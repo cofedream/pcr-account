@@ -230,10 +230,11 @@ service = configure_service(AccountSettings.load("/var/lib/pcr-account"))
 await service.init()
 ```
 
-kanna 迁移时，`login.query` 可以先退化成一层兼容壳，子模块不用改：
+kanna 已经按这个模式迁移：`login.py`、`client/` 和账号表都删掉了，业务模块只保留
+一个 `account.query` 兼容壳，子模块不用改：
 
 ```python
-# kanna/login.py
+# kanna/account.py
 from pcr_account import get_ready_service
 
 async def query(account, is_force=False):
@@ -311,9 +312,10 @@ pytest -q
 
 ## 后续
 
-这个仓库先完成 `pcr_client` + `pcr_account` 的抽取和 Hoshino 插件壳。尚未做的：
+这个仓库先完成 `pcr_client` + `pcr_account` 的抽取和 Hoshino 插件壳。已完成与尚未做的：
 
-1. kanna 改成 `from pcr_account import ...`，删掉自己的 `login.py` 和账号表；
+1. kanna 改成 `from pcr_account import ...`，删掉自己的 `login.py`、`client/` 和账号表
+   （已完成；kanna 的业务库仍保留会战/竞技场/BOX/成员等表）；
 2. pcr-query 改用 `pcr_client`（已完成，见 pcr-query 仓库的 `game/client.py`）；
 3. autopcr 适配层：只从 `pcr_account` 取凭据，保留 autopcr 自己的 `pcrclient` / `datamgr`；
 4. 等 API 稳定后再考虑把 `pcr_client` 拆成独立仓库/独立发行版。

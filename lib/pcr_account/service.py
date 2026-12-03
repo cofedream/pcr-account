@@ -155,7 +155,11 @@ class AccountService:
         return resolve_monitor_account(selector, accounts, default)
 
     async def query(self, account: Account, is_force: bool = False):
-        """返回已登录的客户端；供业务模块复用。"""
+        """返回已登录的客户端；``is_force=True`` 表示显式顶号重登。
+
+        默认路径复用进程内缓存；会话被顶号时抛 ``SessionTakenOverError``，
+        不会自动重登把正在游戏的玩家踢下线。
+        """
         return await self.session.query(account, is_force)
 
     async def verify_account(self, account: Account) -> bool:
@@ -282,7 +286,7 @@ class AccountService:
 
         account.viewer_id = index.user_info.viewer_id
         account.name = index.user_info.user_name
-        self.session.remember(account, client)
+        self.session.remember(account, client, index)
 
         if refresh is not None:
             await self.store.add_refresh(refresh)

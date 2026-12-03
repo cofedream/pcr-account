@@ -26,7 +26,9 @@ from .errors import (
     NeedRefreshError,
     NoneResponseError,
     RiskControlError,
+    SessionExpiredError,
     TutorialError,
+    is_session_expired,
 )
 from .platforms import GamePlatform, Platform
 from .request import (
@@ -273,8 +275,19 @@ class BCRClient(BaseClient):
                 if "server_error" in data:
                     data = data["server_error"]
                     logger.error(f"pcrclient: {request.url} api failed {data}")
+                    result_code = data_headers["result_code"]
+                    status = data.get("status")
+                    if is_session_expired(
+                        result_code, status, data.get("message", "")
+                    ):
+                        # 会话失效（被顶号/超时）。标记在客户端上，会话层据此
+                        # 拒绝自动重登，把「是否顶号」的决定权交给调用方。
+                        self.session_invalid = True
+                        raise SessionExpiredError(
+                            data["message"], data_headers, result_code, status=status
+                        )
                     raise ApiException(
-                        data["message"], data_headers, data_headers["result_code"]
+                        data["message"], data_headers, result_code, status=status
                     )
 
                 return (data, data_headers) if request.header else data
@@ -350,6 +363,7 @@ class BCRClient(BaseClient):
         self.headers["RES-KEY"] = response.res_key
 
     async def login(self):
+        self.session_invalid = False
         if "REQUEST-ID" in self.headers:
             self.headers.pop("REQUEST-ID")
 
@@ -462,11 +476,17 @@ class TWClient(BaseClient):
             if "server_error" in data:
                 data = data["server_error"]
                 code = data_headers["result_code"]
+                status = data.get("status")
                 logger.info(
                     f"pcrclient: {request.url} api failed code = {code}, {data}"
                 )
+                if is_session_expired(code, status, data.get("message", "")):
+                    self.session_invalid = True
+                    raise SessionExpiredError(
+                        data["message"], data["status"], code, status=status
+                    )
                 raise ApiException(
-                    data["message"], data["status"], data_headers["result_code"]
+                    data["message"], data["status"], code, status=status
                 )
 
             return data
@@ -483,6 +503,7 @@ class TWClient(BaseClient):
 
     async def login(self):
         # self.headers["APP-VER"] = await self.get_ver()
+        self.session_invalid = False
         self.headers["APP-VER"] = get_config().version
         await self.callapi(CheckAgreementRequest())
         await self.callapi(CheckGameStartRequest())

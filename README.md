@@ -198,6 +198,30 @@ print(outcome.text())
 account, error = await service.select_account(qq, "2")
 ```
 
+#### 登录缓存与「顶号」保护
+
+- 登录成功后客户端按 `(游戏ID, 服务器)` 缓存在进程内，`verify_ttl`（默认 300 秒）内直接复用，**不再请求游戏服**。以前每条指令都会拉一次完整的 `load_index`，现在最多每 5 分钟一次。
+- 超过 TTL 才做一次探活；探活遇到网络错误时保留缓存、不重登，把客户端直接交给调用方。
+- 玩家自己登录游戏会让机器人的会话失效（服务端返回 201 / 4 / 6002，或消息里带「回到标题界面」）。这时 `query()` **不会自动重登**，而是抛 `SessionTakenOverError`——自动登录会把正在游戏的玩家踢下线。
+- 每天 5:00 的每日重置也会让旧会话失效，但那是游戏本身的重置：登录时记下 `load_index` 的 `daily_reset_time`，到点后自动重登，不会顶掉玩家。
+- 明确要顶号重登的调用方传 `is_force=True`（绑定、用户主动发起的监控启动等）；进程重启后内存缓存丢失，第一次查询会按正常流程登录。
+- 自定义 TTL 可以注入会话对象：
+
+```python
+from pcr_account import (
+    AccountService,
+    AccountSettings,
+    AccountStore,
+    ClientSession,
+)
+
+settings = AccountSettings.load("/var/lib/pcr-account")
+store = AccountStore(settings.db_path)
+await store.create_all()
+session = ClientSession(store, verify_ttl=600)
+service = AccountService(settings, store=store, session=session)
+```
+
 #### 多插件共享登录（进程级单例）
 
 上面直接 `AccountService(...)` 是独立实例。多个插件要共享账号库和已登录客户端，用 `pcr_account.runtime` 的进程级单例：
@@ -268,6 +292,8 @@ finally:
 - **存储平台 vs 登录平台**：`Platform`（B服 0 / 渠道服 1 / 台服 2）只用于账号库；游戏请求头里的 `GamePlatform` 是 `"2"` / `"4"`。两者不要混用。
 - **独立数据库**：pcr-account 用 `pcr_account.db`，kanna / autopcr 各自保留业务库，避免多个插件对同一个 SQLite 文件抢写锁。
 - **进程级单例**：`pcr_account.runtime` 让多个插件共享同一个 `AccountService`（账号库、登录缓存、过码通知）。直接 `AccountService(...)` 仍是独立实例，适合脚本和测试。
+- **会话失效不自动重登**：玩家自己登录游戏会顶掉机器人的会话。`query()` 只做缓存复用和 TTL 探活，检测到会话失效就抛 `SessionTakenOverError`；只有显式 `is_force=True` 才会重新登录，避免把玩家踢下线。每日 5:00 的重置是例外，到 `daily_reset_time` 会自动重登。
+- **凭据续期与会话重登是两回事**：`access_key` 过期由保存的 B 站账密自动续期并写回数据库；会话失效则交给调用方决定要不要顶号。
 - **per-QQ 账号 vs 单账号配置**：pcr-query / pcrjjc2 是单账号 `config.json`，只需要 `pcr_client`；`pcr_account` 的 per-QQ 模型是给 bot 用的。
 - **过码通知注入**：库不直接发 QQ 消息；插件把 `private_send` 作为 `notifier` 注入。共享单例时只需要 pcr-account 插件壳注入一次。
 

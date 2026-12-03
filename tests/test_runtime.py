@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pcr_account import AccountSettings
+from pcr_account import Account, AccountSettings
 from pcr_account.runtime import (
     close_service,
     configure_service,
@@ -43,10 +43,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_singleton_shares_the_login_cache(self):
         service = configure_service(self.settings())
         client = object()
-        service.session.cache[(1001, 0)] = client
+        account = Account(user_id=123, platform=0, viewer_id=1001)
+        service.session.remember(account, client)
 
         # 另一个插件拿到的是同一个对象，也就看到同一份已登录客户端。
-        self.assertIs(get_service().session.cache[(1001, 0)], client)
+        self.assertIs(get_service().session.cache[(1001, 0)].client, client)
 
     async def test_singleton_shares_the_account_store(self):
         service = configure_service(self.settings())

@@ -32,8 +32,8 @@ class FakeSession:
         account.name = "栞栞"
         return SimpleNamespace(viewer_id=account.viewer_id)
 
-    def remember(self, account, client):
-        self.remembered.append((account, client))
+    def remember(self, account, client, index=None):
+        self.remembered.append((account, client, index))
 
     def forget(self, account):
         self.forgotten.append(account)

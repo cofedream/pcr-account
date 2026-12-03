@@ -54,6 +54,9 @@ class BaseClient:
         self.call_lock: asyncio.Lock = asyncio.Lock()
         self.headers: dict = None
         self.client: httpx.AsyncClient = None
+        # 服务端返回「会话失效」（result_code 201）后置为 True。登录会话层
+        # 据此判断「被顶号」，避免自动重登把正在游戏的玩家踢下线。
+        self.session_invalid: bool = False
 
     def set_platform(self, platform: int):
         self.headers["PLATFORM-ID"] = platform

@@ -19,7 +19,7 @@ kanna 等业务插件只需 ``from pcr_account import AccountService``。
         await store.close()
 """
 
-from .errors import AccountError, BindError, NoAccountError
+from .errors import AccountError, BindError, NoAccountError, SessionTakenOverError
 from .models import Account, RefreshAccount
 from .playerprefs import parse_playerprefs
 from .service import AccountService, BindOutcome, PlayerPrefsOutcome
@@ -64,6 +64,7 @@ __all__ = [
     "NoAccountError",
     "PlayerPrefsOutcome",
     "RefreshAccount",
+    "SessionTakenOverError",
     "close_service",
     "configure_service",
     "format_account_list",

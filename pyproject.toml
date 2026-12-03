@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pcr-account"
-version = "0.1.1"
+version = "0.2.0"
 description = "公主连结账号与登录核心：B站/渠道服/台服绑定、多账号、access_key 续期"
 readme = "README.md"
 license = "AGPL-3.0-only"

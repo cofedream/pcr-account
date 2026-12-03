@@ -3,6 +3,9 @@
 不依赖 Hoshino / NoneBot。Hoshino 插件壳在仓库根目录的 ``service.py``；
 kanna 等业务插件只需 ``from pcr_account import AccountService``。
 
+同一个进程里多个插件要共享账号库和登录缓存时，用 ``get_ready_service()``
+取进程级单例，不要各自 ``AccountService(...)``。
+
 低层 API 也可以单独用：
 
     from pcr_account import AccountStore, ClientSession
@@ -22,6 +25,13 @@ from .playerprefs import parse_playerprefs
 from .service import AccountService, BindOutcome, PlayerPrefsOutcome
 from .session import ClientSession, rebind_hint
 from .settings import AccountSettings
+from .runtime import (
+    close_service,
+    configure_service,
+    get_ready_service,
+    get_service,
+    has_service,
+)
 from .store import AccountStore, LegacyImportResult
 from .texts import (
     format_account_list,
@@ -54,12 +64,17 @@ __all__ = [
     "NoAccountError",
     "PlayerPrefsOutcome",
     "RefreshAccount",
+    "close_service",
+    "configure_service",
     "format_account_list",
     "format_bind_success",
     "format_default_done",
     "format_not_bound",
     "format_unbind_done",
+    "get_ready_service",
+    "get_service",
     "group_default_accounts",
+    "has_service",
     "is_default_account",
     "parse_platform",
     "parse_playerprefs",

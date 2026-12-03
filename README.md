@@ -38,6 +38,8 @@ MODULES_ON = {
 
 插件入口会自动把 `lib/` 加到 `sys.path`，**不需要**先 `pip install` 就能加载。运行时依赖见 `requirements.txt`（httpx / msgpack / pycryptodome / loguru / SQLAlchemy / sqlmodel / aiosqlite）。
 
+> 如果**其他插件**也要 `from pcr_account import ...` 共享账号与登录缓存，建议仍然执行 `pip install -e`。插件壳的 `sys.path` 注入只在它自己被 import 之后生效，而 Hoshino 按插件名排序加载，先加载的插件顶层 import `pcr_account` 可能失败。
+
 ### 作为库（pcr-query、独立脚本）
 
 ```bash
@@ -71,6 +73,8 @@ pcr_account/data/
 | `PCR_ACCOUNT_DATA_DIR` | 账号插件的数据目录 |
 | `PCR_ACCOUNT_DB` | 账号库文件路径 |
 | `PCR_ACCOUNT_LEGACY_DB` | kanna 旧 `data.db` 路径，首次启动且新库为空时导入 |
+
+Hoshino 插件壳在 import 时会把 `PCR_ACCOUNT_DATA_DIR` 默认设为插件目录下的 `data/`；单独使用库时默认是 `~/.pcr_account`。**多个插件要共享账号库时，建议在部署环境里显式设置 `PCR_ACCOUNT_DATA_DIR`**，避免插件壳和库各自落到不同目录。
 
 `token.json` 沿用 kanna 的字段名：
 
@@ -189,6 +193,49 @@ print(outcome.text())
 account, error = await service.select_account(qq, "2")
 ```
 
+#### 多插件共享登录（进程级单例）
+
+上面直接 `AccountService(...)` 是独立实例。多个插件要共享账号库和已登录客户端，用 `pcr_account.runtime` 的进程级单例：
+
+同一进程里如果每个插件都 `AccountService(...)`，账号库虽然是同一个 SQLite 文件，但每个插件会有自己的 engine 和登录缓存，同一个账号可能被重复登录。
+
+```python
+from pcr_account import get_ready_service
+
+# 不要在 import 阶段调用；放到 on_startup 或指令处理函数里。
+service = await get_ready_service()
+account, error = await service.select_account(qq, "")
+client = await service.query(account)
+```
+
+- `pcr_account.runtime` 里只有一个 `AccountService`，所有插件共用同一个 `AccountStore`（engine）和 `ClientSession`（已登录客户端缓存），不会重复登录同一个账号。
+- 过码通知也共用：pcr-account 插件壳已经注入 `private_send`，其他插件不用再注入。
+- 第一次 `configure_service()` 决定数据目录；之后传入不同目录会抛 `RuntimeError`，避免两个插件各连一个库还以为在共享。
+- 不要在 `import` 阶段调用 `get_service()` / `get_ready_service()` / `configure_service()`；放到 `on_startup` 或指令处理函数里。
+- 所有插件必须 import **同一份**安装好的 `pcr_account`，不要把库再 vendor 一份到插件目录里，否则 `runtime` 单例也会各有一份。
+- 只在**单进程**内有效。多进程部署需要外部共享存储，当前不支持。
+- 不要用 `AccountService(...)` 再建独立实例来“共享”；那会绕过单例，回到各自缓存。脚本/测试里需要独立实例时除外。
+
+非 Hoshino 的独立进程可以自己初始化单例：
+
+```python
+from pcr_account import AccountSettings, configure_service
+
+service = configure_service(AccountSettings.load("/var/lib/pcr-account"))
+await service.init()
+```
+
+kanna 迁移时，`login.query` 可以先退化成一层兼容壳，子模块不用改：
+
+```python
+# kanna/login.py
+from pcr_account import get_ready_service
+
+async def query(account, is_force=False):
+    service = await get_ready_service()
+    return await service.query(account, is_force)
+```
+
 低层 API 也可以单独用：
 
 ```python
@@ -214,8 +261,9 @@ finally:
 
 - **存储平台 vs 登录平台**：`Platform`（B服 0 / 渠道服 1 / 台服 2）只用于账号库；游戏请求头里的 `GamePlatform` 是 `"2"` / `"4"`。两者不要混用。
 - **独立数据库**：pcr-account 用 `pcr_account.db`，kanna / autopcr 各自保留业务库，避免多个插件对同一个 SQLite 文件抢写锁。
+- **进程级单例**：`pcr_account.runtime` 让多个插件共享同一个 `AccountService`（账号库、登录缓存、过码通知）。直接 `AccountService(...)` 仍是独立实例，适合脚本和测试。
 - **per-QQ 账号 vs 单账号配置**：pcr-query / pcrjjc2 是单账号 `config.json`，只需要 `pcr_client`；`pcr_account` 的 per-QQ 模型是给 bot 用的。
-- **过码通知注入**：库不直接发 QQ 消息；插件把 `private_send` 作为 `notifier` 注入。
+- **过码通知注入**：库不直接发 QQ 消息；插件把 `private_send` 作为 `notifier` 注入。共享单例时只需要 pcr-account 插件壳注入一次。
 
 ## 测试
 
@@ -229,6 +277,7 @@ pytest -q
 - 多账号 / 默认账号 / 续期凭据 / 旧库导入；
 - 绑定编排、解绑、切换默认、上传文件；
 - 登录缓存与 access_key 过期续期；
+- 进程级单例：多插件拿到同一个 `AccountService`、同一份登录缓存；
 - `pcr_client` 的纯逻辑（版本缓存、过码配置、服务器选择、`check_client` 重试）；
 - 库不 import hoshino / nonebot 的隔离测试。
 

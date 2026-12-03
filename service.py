@@ -1,6 +1,8 @@
 """pcr账号 Hoshino 插件壳：只负责指令、消息和启动钩子。
 
 核心逻辑都在 ``pcr_account`` 里；这个文件不直接碰数据库和游戏客户端。
+它同时负责注册进程级 ``AccountService`` 单例：其他插件通过
+``pcr_account.get_ready_service()`` 拿到同一个账号库、登录缓存和过码通知。
 出刀/竞技场监控的运行状态（原来的 ``run_group`` 和「缓存运行群」指令）
 不属于账号层，留在 kanna。
 """
@@ -17,8 +19,8 @@ from hoshino.typing import CommandSession, CQEvent, HoshinoBot
 from nonebot import NoticeSession, logger, on_command, on_notice, on_startup
 
 from pcr_account import (
-    AccountService,
     AccountSettings,
+    configure_service,
     format_bind_success,
     split_default_flag,
 )
@@ -63,7 +65,7 @@ async def _notify(qq_id: int, message: str) -> None:
 
 
 settings = AccountSettings.load(_data_dir())
-service = AccountService(settings, notifier=_notify)
+service = configure_service(settings, notifier=_notify)
 
 
 @on_startup

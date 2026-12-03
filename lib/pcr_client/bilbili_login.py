@@ -81,15 +81,39 @@ def setsign(data: Dict[str, str]) -> str:
     return result
 
 
+def _mask(text: str, keep_head: int = 3, keep_tail: int = 2) -> str:
+    """账号只打掩码，避免日志里出现完整 B 站账号。"""
+    text = "" if text is None else str(text)
+    if len(text) <= keep_head + keep_tail:
+        return "*" * len(text)
+    return f"{text[:keep_head]}{'*' * (len(text) - keep_head - keep_tail)}{text[-keep_tail:]}"
+
+
+def _apply_device(data: dict, device: Optional[dict]) -> dict:
+    """把部署方提供的设备指纹写进 SDK 请求体。
+
+    模板里的 imei / udid / android_id / mac / buvid / model / dp 都是占位值；
+    所有部署共用一套会把「设备封禁」变成「全部部署一起被封」。pcr-query 这类
+    调用方可以从自己的状态目录读出持久化指纹后传进来。
+    """
+    if device:
+        data.update(device)
+    return data
+
+
 async def try_login(
     account: str,
     password: str,
     challenge: Optional[str] = "",
     gt_user: Optional[str] = "",
     validate: Optional[str] = "",
+    device: Optional[dict] = None,
 ) -> Tuple[str]:
-    rsa = await sendpost(f"{bililogin}api/client/rsa", setsign(json.loads(modolrsa)))
-    data = json.loads(modollogin)
+    rsa = await sendpost(
+        f"{bililogin}api/client/rsa",
+        setsign(_apply_device(json.loads(modolrsa), device)),
+    )
+    data = _apply_device(json.loads(modollogin), device)
     public_key = rsa["rsa_key"]
     data["access_key"] = ""
     data["gt_user_id"] = gt_user
@@ -312,20 +336,23 @@ async def get_access_key(
     bili_pwd: str,
     qq_id: int = 0,
     notifier: Optional[CaptchaNotifier] = None,
+    device: Optional[dict] = None,
 ) -> Tuple[str, str]:
     """用 B 站帐密换 ``(uid, access_key)``，需要时自动过码。
 
     ``qq_id`` 只用于把验证链接私聊给对应用户；独立脚本可以传 0 并注入自己的
-    ``notifier``。日志不会输出密码。
+    ``notifier``。``device`` 是可选设备指纹（下发到 SDK 的 imei / udid /
+    android_id / mac / buvid / model / dp 等字段），不传则用模板里的默认值。
+    日志不会输出密码。
     """
-    logger.info(f"logging in with acc={bili_account}")
+    logger.info(f"logging in with acc={_mask(bili_account)}")
     try:
-        return await try_login(bili_account, bili_pwd)
+        return await try_login(bili_account, bili_pwd, device=device)
     except NeedCaptchError:
         logger.info("需要验证码，尝试过码")
         cap = await sendpost(
             f"{bililogin}api/client/start_captcha",
-            setsign(json.loads(modolcaptch)),
+            setsign(_apply_device(json.loads(modolcaptch), device)),
         )
         validate = await make_captch(
             cap["gt"],
@@ -340,4 +367,5 @@ async def get_access_key(
             validate["challenge"],
             validate["gt_user_id"],
             validate["validate"],
+            device=device,
         )

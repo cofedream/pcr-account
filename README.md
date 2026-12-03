@@ -43,7 +43,12 @@ MODULES_ON = {
 ### 作为库（pcr-query、独立脚本）
 
 ```bash
+# 其他项目依赖本仓库时用仓库地址（写进 requirements 也用它）：
+pip install "pcr-account @ git+https://github.com/cofedream/pcr-account.git@main"
+
+# 本地开发需要改代码时再用 editable：
 pip install -e /path/to/pcr-account
+
 # 或者只装运行时依赖：
 pip install -r /path/to/pcr-account/requirements.txt
 ```
@@ -164,9 +169,9 @@ index = await check_client(client)
 print(index.user_info.viewer_id, index.user_info.user_name)
 ```
 
-- `BCRClient`：B服 / 渠道服，构造参数 `(uid, access_key, platform)`；
+- `BCRClient`：B服 / 渠道服，构造参数 `(uid, access_key, platform, channel=1, version=None)`；`platform` 是账号库的服务器编号（B服 0 / 渠道服 1），`channel` 会透传给游戏 `sdk_login`，`version` 可覆盖这个客户端的 `APP-VER`；
 - `TWClient`：台服，构造参数 `(short_udid, udid, viewer_id)`；
-- `get_access_key(bili_account, bili_password, qq_id, notifier=...)`：B站帐密换 `(uid, access_key)`，需要时自动过码；
+- `get_access_key(bili_account, bili_password, qq_id, notifier=..., device=...)`：B站帐密换 `(uid, access_key)`，需要时自动过码；`device` 可选，用来覆盖 SDK 登录请求体里的设备指纹（imei / udid / android_id / mac / buvid / model / dp 等）；
 - `check_client(client)`：拉一次 `load_index`，网络错误重试 3 次；
 - `configure(...)`：数据目录、版本号、过码配置、通知回调；不调用也能用默认值（`~/.pcr_client`）。
 
@@ -265,6 +270,29 @@ finally:
 - **per-QQ 账号 vs 单账号配置**：pcr-query / pcrjjc2 是单账号 `config.json`，只需要 `pcr_client`；`pcr_account` 的 per-QQ 模型是给 bot 用的。
 - **过码通知注入**：库不直接发 QQ 消息；插件把 `private_send` 作为 `notifier` 注入。共享单例时只需要 pcr-account 插件壳注入一次。
 
+## 开发
+
+```bash
+cd /path/to/pcr-account
+python -m venv .venv
+. .venv/bin/activate
+pip install -e ".[dev]"
+pytest -q
+```
+
+- 需要 Python >= 3.10。
+- `lib/` 下的 `pcr_client` / `pcr_account` 不 import hoshino / nonebot；测试里有隔离断言，新增代码别破坏它。
+- 测试不联网：登录、协议、过码都用 fake / mock 覆盖。
+- 单独跑某个文件：`pytest tests/test_runtime.py -q`。
+
+其他项目依赖本仓库时，**用仓库地址而不是相对路径**：
+
+```text
+pcr-account @ git+https://github.com/cofedream/pcr-account.git@main
+```
+
+本地开发需要改 pcr-account 时，再在目标项目的 venv 里用 `pip install -e /path/to/pcr-account` 覆盖；不要把 `-e ../pcr-account` 写进提交的依赖文件。
+
 ## 测试
 
 ```bash
@@ -278,7 +306,7 @@ pytest -q
 - 绑定编排、解绑、切换默认、上传文件；
 - 登录缓存与 access_key 过期续期；
 - 进程级单例：多插件拿到同一个 `AccountService`、同一份登录缓存；
-- `pcr_client` 的纯逻辑（版本缓存、过码配置、服务器选择、`check_client` 重试）；
+- `pcr_client` 的纯逻辑（版本缓存、过码配置、服务器选择、`check_client` 重试、SDK 登录设备指纹覆盖）；
 - 库不 import hoshino / nonebot 的隔离测试。
 
 ## 后续
@@ -286,7 +314,7 @@ pytest -q
 这个仓库先完成 `pcr_client` + `pcr_account` 的抽取和 Hoshino 插件壳。尚未做的：
 
 1. kanna 改成 `from pcr_account import ...`，删掉自己的 `login.py` 和账号表；
-2. pcr-query 改用 `pcr_client`；
+2. pcr-query 改用 `pcr_client`（已完成，见 pcr-query 仓库的 `game/client.py`）；
 3. autopcr 适配层：只从 `pcr_account` 取凭据，保留 autopcr 自己的 `pcrclient` / `datamgr`；
 4. 等 API 稳定后再考虑把 `pcr_client` 拆成独立仓库/独立发行版。
 

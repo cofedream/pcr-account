@@ -185,10 +185,17 @@ async def close_http_clients() -> None:
 
 
 class BCRClient(BaseClient):
-    def __init__(self, uid: str, access_key: str, platform: int):
+    def __init__(
+        self,
+        uid: str,
+        access_key: str,
+        platform: int,
+        channel: int = 1,
+        version: Optional[str] = None,
+    ):
         super().__init__()
         self.headers = bcr_headers.copy()
-        self.headers["APP-VER"] = get_config().version
+        self.headers["APP-VER"] = version or get_config().version
         self.qudao = (
             GamePlatform.b_id.value
             if platform == Platform.b_id.value
@@ -202,6 +209,7 @@ class BCRClient(BaseClient):
         self.uid = uid
         self.access_key = access_key
         self.platfrom = platform
+        self.channel = channel
         if self.qudao == GamePlatform.qu_id.value:
             self.headers["RES-KEY"] = "d145b29050641dac2f8b19df0afe0e59"
         self.device_index = 0
@@ -308,7 +316,10 @@ class BCRClient(BaseClient):
         try:
             lres, data_headers = await self.callapi(
                 ToolSdkLoginRequest(
-                    uid=self.uid, access_key=self.access_key, platform=self.qudao
+                    uid=self.uid,
+                    access_key=self.access_key,
+                    platform=self.qudao,
+                    channel_id=str(self.channel),
                 )
             )
             response = ToolSdkLoginResponse(**lres)

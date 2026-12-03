@@ -2,8 +2,10 @@
 
 import hashlib
 import unittest
+from unittest.mock import AsyncMock, patch
 
-from pcr_client.bilbili_login import _apply_device, setsign
+from pcr_client.bilbili_login import _apply_device, setsign, try_login
+from pcr_client.errors import UnknowError
 
 
 class DeviceOverrideTests(unittest.TestCase):
@@ -35,3 +37,13 @@ class SignTests(unittest.TestCase):
             (raw + "fe8aac4e02f845b8ad67c427d48bfaf1").encode()
         ).hexdigest()
         self.assertTrue(body.endswith(f"sign={expected}"))
+
+class RsaErrorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_rsa_key_becomes_readable_error(self):
+        with patch(
+            "pcr_client.bilbili_login.sendpost",
+            AsyncMock(return_value={"code": -3, "message": "sign error"}),
+        ):
+            with self.assertRaises(UnknowError) as ctx:
+                await try_login("account", "password")
+        self.assertIn("sign error", str(ctx.exception))

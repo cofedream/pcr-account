@@ -123,6 +123,12 @@ async def try_login(
         f"{bililogin}api/client/rsa",
         setsign(_apply_device(json.loads(modolrsa), device)),
     )
+    if "rsa_key" not in rsa:
+        # 以前这里直接 rsa["rsa_key"]，服务端返回 sign error 时只会抛一个
+        # 没有上下文的 KeyError；把 code/message 带出来方便定位。
+        raise UnknowError(
+            f"获取 RSA 公钥失败：{rsa.get('code')} {rsa.get('message', '')}".strip()
+        )
     data = _apply_device(json.loads(modollogin), device)
     public_key = rsa["rsa_key"]
     data["access_key"] = ""

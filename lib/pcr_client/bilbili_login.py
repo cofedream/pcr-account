@@ -69,16 +69,26 @@ async def sendpost(url: str, data: dict) -> dict:
 
 
 def setsign(data: Dict[str, str]) -> str:
+    """把请求体拼成 ``k=v&...&sign=...``。
+
+    两个细节缺一不可：
+
+    - 签名按**原始值**拼（服务端也是这么算的）；
+    - 请求体里的每个值都要 URL 编码。设备指纹里的 ``udid`` 是 base64，
+      可能带 ``+`` / ``=``；不编码时服务端会把它解析成空格/分隔符，签名
+      随即对不上，``/api/client/rsa`` 返回 ``{"code": -3, "message": "sign error"}``。
+    """
     data["timestamp"] = int(time.time())
     data["client_timestamp"] = int(time.time())
-    result = f"pwd={urllib.parse.quote(data['pwd'])}&" if "pwd" in data else ""
-    result += "".join([f"{key}={data[key]}&" for key in data])
     sign = (
         "".join([f"{data[key]}" for key in sorted(data)])
         + "fe8aac4e02f845b8ad67c427d48bfaf1"
     )
-    result += f"sign={hashlib.md5(sign.encode()).hexdigest()}"
-    return result
+    body = "&".join(
+        f"{key}={urllib.parse.quote(str(value), safe='')}"
+        for key, value in data.items()
+    )
+    return f"{body}&sign={hashlib.md5(sign.encode()).hexdigest()}"
 
 
 def _mask(text: str, keep_head: int = 3, keep_tail: int = 2) -> str:
@@ -136,7 +146,7 @@ async def try_login(
     if res["code"] == 500053:
         raise RiskControlError
     if "access_key" in res:
-        return res["uid"], res["access_key"]
+        return str(res["uid"]), str(res["access_key"])
     logger.error(str(res))
     raise UnknowError(f"{res.get('code')} {res.get('message', '')}".strip())
 

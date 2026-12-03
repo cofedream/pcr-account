@@ -1,8 +1,9 @@
 """B 站 SDK 登录请求体里的设备指纹覆盖。"""
 
+import hashlib
 import unittest
 
-from pcr_client.bilbili_login import _apply_device
+from pcr_client.bilbili_login import _apply_device, setsign
 
 
 class DeviceOverrideTests(unittest.TestCase):
@@ -16,3 +17,21 @@ class DeviceOverrideTests(unittest.TestCase):
     def test_none_device_keeps_template(self):
         payload = {"imei": "template"}
         self.assertEqual(_apply_device(payload, None)["imei"], "template")
+
+
+class SignTests(unittest.TestCase):
+    def test_values_are_url_encoded_but_signature_uses_raw_values(self):
+        # udid 是 base64，可能带 + / =；不编码会被服务端解析成空格/分隔符，
+        # /api/client/rsa 会返回 sign error（code -3）。
+        data = {"udid": "a+b=", "model": "SM G9600", "timestamp": 0,
+                "client_timestamp": 0}
+        body = setsign(data)
+
+        self.assertIn("udid=a%2Bb%3D", body)
+        self.assertIn("model=SM%20G9600", body)
+
+        raw = "".join(f"{data[key]}" for key in sorted(data))
+        expected = hashlib.md5(
+            (raw + "fe8aac4e02f845b8ad67c427d48bfaf1").encode()
+        ).hexdigest()
+        self.assertTrue(body.endswith(f"sign={expected}"))

@@ -1,0 +1,9 @@
+# pcr-account 运行时依赖（Hoshino 插件部署用）
+# 版本范围与 HoshinoBot 当前 venv 对齐；单独跑库时 pip install -e . 会自动装。
+httpx>=0.24
+msgpack>=1.0
+pycryptodome>=3.18
+loguru>=0.6
+SQLAlchemy>=2.0,<2.1
+sqlmodel>=0.0.16,<1.0
+aiosqlite>=0.19

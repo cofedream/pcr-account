@@ -1,0 +1,274 @@
+"""pcr账号 Hoshino 插件壳：只负责指令、消息和启动钩子。
+
+核心逻辑都在 ``pcr_account`` 里；这个文件不直接碰数据库和游戏客户端。
+出刀/竞技场监控的运行状态（原来的 ``run_group`` 和「缓存运行群」指令）
+不属于账号层，留在 kanna。
+"""
+
+from __future__ import annotations
+
+import os
+import traceback
+from pathlib import Path
+
+import httpx
+from hoshino import Service
+from hoshino.typing import CommandSession, CQEvent, HoshinoBot
+from nonebot import NoticeSession, logger, on_command, on_notice, on_startup
+
+from pcr_account import (
+    AccountService,
+    AccountSettings,
+    format_bind_success,
+    split_default_flag,
+)
+from pcr_client import AccessKeyExpiredError, decrypt_access_key
+
+try:
+    from ..multicq_send import private_send
+except ImportError:  # 独立测试或没装 multicq_send 时，过码消息降级为日志
+    async def private_send(qq_id: int, message: str) -> None:
+        logger.warning(f"multicq_send 不可用，未向 {qq_id} 发送过码消息：{message}")
+
+
+sv_help = """
+（加好友私聊）
+【绑定账号+账号+密码】加号为空格，access_key过期可自动续期
+【B绑定账号+uid+access_key】加号为空格，无需帐密，凭据过期后需重新提取并重新绑定
+【渠绑定账号+login_id+token】加号为空格
+【台绑定账号+short_udid+udid_viewer_id】加号为空格
+同一个QQ可以绑定多个账号（同一服务器也可以绑多个），绑定指令末尾加「默认」可把它设为默认账号
+【查看绑定账号】查看自己绑定的所有账号，带 [默认] 的账号供指令默认使用
+【切换默认账号+序号】把列表里的某个账号设为默认账号，之后所有指令默认使用它
+【解绑账号+服务器或序号】立即删除绑定，如：解绑账号 B服 / 解绑账号 2
+login_id和token群里有提取器
+short_udid、udid和viewer_id也有提取器
+B服的uid和access_key也有提取器
+"""
+
+sv = Service("pcr账号", help_=sv_help, visible=True, bundle="pcr账号")
+
+PLUGIN_ROOT = Path(__file__).resolve().parent
+
+
+def _data_dir() -> Path:
+    override = os.environ.get("PCR_ACCOUNT_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
+    return PLUGIN_ROOT / "data"
+
+
+async def _notify(qq_id: int, message: str) -> None:
+    await private_send(qq_id, message)
+
+
+settings = AccountSettings.load(_data_dir())
+service = AccountService(settings, notifier=_notify)
+
+
+@on_startup
+async def init_database() -> None:
+    imported = await service.init()
+    if imported is not None:
+        logger.info(
+            "pcr账号：已从旧库导入 "
+            f"{imported.accounts} 个账号、{imported.refresh_accounts} 份续期凭据"
+        )
+
+
+async def _ensure_ready() -> None:
+    # 启动钩子理论上已经建表；单测或热重载直接调指令时再兜底一次。
+    await service.init()
+
+
+@sv.on_fullmatch("绑定账号帮助", only_to_me=False)
+async def send_bind_help(bot: HoshinoBot, ev: CQEvent):
+    await bot.send(ev, sv_help)
+    await bot.send_private_msg(user_id=ev.user_id, message=sv_help)
+
+
+@on_command("绑定账号帮助", only_to_me=False)
+async def send_bind_help_private(session: CommandSession):
+    """私聊里的「绑定账号帮助」。
+
+    Hoshino 的 Service 触发器只处理群消息，私聊需要交给 nonebot 的命令处理器；
+    群消息仍由上面的 sv 处理器负责，这里直接跳过。
+    """
+    if session.ctx.detail_type != "private":
+        return
+    await session.send(sv_help)
+
+
+@on_command("绑定账号")
+async def bind_support(session: CommandSession):
+    content, want_default = split_default_flag(
+        session.ctx.message.extract_plain_text().split()
+    )
+    qq_id = session.ctx.user_id
+    if len(content) != 3:
+        await session.send(sv_help)
+        return
+
+    try:
+        outcome = await service.bind_by_password(
+            qq_id, content[1], content[2], want_default
+        )
+        await session.send(format_bind_success(outcome.account, outcome.default))
+    except Exception as e:
+        logger.error(traceback.format_exc())
+        await session.send(f"绑定失败{str(e)}")
+
+
+@on_command(
+    "B绑定账号",
+    aliases=("b绑定账号", "B服绑定账号", "b服绑定账号"),
+)
+async def bind_support_b(session: CommandSession):
+    content, want_default = split_default_flag(
+        session.ctx.message.extract_plain_text().split()
+    )
+    qq_id = session.ctx.user_id
+    if len(content) != 3:
+        await session.send(sv_help)
+        return
+    uid, access_key = content[1], content[2]
+    if not uid.isdigit():
+        await session.send(
+            "uid 应为B站数字账号（例如 123456789）\n"
+            "如果你想用B站帐密绑定，请发送【绑定账号 账号 密码】"
+        )
+        return
+    try:
+        outcome = await service.bind_by_access_key(
+            qq_id, uid, access_key, want_default
+        )
+        await session.send(format_bind_success(outcome.account, outcome.default))
+    except AccessKeyExpiredError as e:
+        await session.send(str(e))
+    except Exception as e:
+        logger.error(traceback.format_exc())
+        await session.send(f"绑定失败{str(e)}")
+
+
+@on_command("渠绑定账号")
+async def bind_support_qu(session: CommandSession):
+    content, want_default = split_default_flag(
+        session.ctx.message.extract_plain_text().split()
+    )
+    qq_id = session.ctx.user_id
+    if len(content) == 3:
+        token = content[2]
+    elif len(content) == 4:
+        token = decrypt_access_key(f"{content[2]} {content[3]}")
+    else:
+        await session.send(sv_help)
+        return
+    try:
+        outcome = await service.bind_by_channel(
+            qq_id, content[1], token, want_default
+        )
+        await session.send(format_bind_success(outcome.account, outcome.default))
+    except Exception as e:
+        logger.error(traceback.format_exc())
+        await session.send(f"绑定失败{str(e)}")
+
+
+@on_command("台绑定账号")
+async def bind_support_tw(session: CommandSession):
+    content, want_default = split_default_flag(
+        session.ctx.message.extract_plain_text().split()
+    )
+    qq_id = session.ctx.user_id
+    if len(content) < 4:
+        await session.send(sv_help)
+        return
+    short_udid = content[1]
+    udid = content[2]
+    view_id = int(content[3])
+    try:
+        outcome = await service.bind_by_tw(
+            qq_id, short_udid, udid, view_id, want_default
+        )
+        await session.send(format_bind_success(outcome.account, outcome.default))
+    except Exception as e:
+        logger.error(traceback.format_exc())
+        await session.send(f"绑定失败{str(e)}")
+
+
+@sv.on_fullmatch("查看绑定账号", "查询绑定账号")
+async def view_bound_account(bot: HoshinoBot, ev: CQEvent):
+    await _ensure_ready()
+    await bot.send(ev, await service.list_text(ev.user_id))
+
+
+@sv.on_prefix("解绑账号", "删除绑定账号")
+async def unbind_bound_account(bot: HoshinoBot, ev: CQEvent):
+    await _ensure_ready()
+    await bot.send(
+        ev, await service.unbind_text(ev.user_id, ev.message.extract_plain_text())
+    )
+
+
+@sv.on_prefix("切换默认账号", "设定默认账号", "设为默认账号")
+async def switch_default_account(bot: HoshinoBot, ev: CQEvent):
+    await _ensure_ready()
+    await bot.send(
+        ev,
+        await service.switch_default_text(
+            ev.user_id, ev.message.extract_plain_text()
+        ),
+    )
+
+
+@on_command("查看绑定账号", aliases=("查询绑定账号",))
+async def view_bound_account_private(session: CommandSession):
+    await _ensure_ready()
+    await session.send(await service.list_text(session.ctx.user_id))
+
+
+@on_command("解绑账号", aliases=("删除绑定账号",))
+async def unbind_bound_account_private(session: CommandSession):
+    await _ensure_ready()
+    args = session.current_arg_text or ""
+    await session.send(await service.unbind_text(session.ctx.user_id, args))
+
+
+@on_command(
+    "切换默认账号",
+    aliases=("设定默认账号", "设为默认账号"),
+)
+async def switch_default_account_private(session: CommandSession):
+    await _ensure_ready()
+    args = session.current_arg_text or ""
+    await session.send(await service.switch_default_text(session.ctx.user_id, args))
+
+
+@on_notice("offline_file")
+async def qu_bind(session: NoticeSession):
+    file = session.event.file
+    # 防止贱民传过大文件搞事情
+    if file["size"] // 1024 // 1024 >= 1 or (
+        "v2.playerprefs" not in file["name"] and "base.track" not in file["name"]
+    ):
+        return
+
+    qq_id = session.ctx.user_id
+    await _ensure_ready()
+    async with httpx.AsyncClient() as client:
+        res = await client.get(url=file["url"])
+    try:
+        outcome = await service.save_playerprefs(
+            qq_id, file["name"], res.content.decode()
+        )
+    except Exception as e:
+        logger.error(traceback.format_exc())
+        await session.send(f"绑定失败{str(e)}")
+        return
+
+    await session.send("接受文件成功")
+    if outcome.saved is None:
+        return
+    if outcome.verified:
+        await session.send("绑定成功")
+    elif outcome.error is not None:
+        logger.error(f"pcr账号：上传文件已保存，但登录校验失败：{outcome.error}")

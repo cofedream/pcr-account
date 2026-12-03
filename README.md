@@ -243,4 +243,16 @@ pytest -q
 
 ## License
 
-本仓库尚未声明许可证。抽取来源 kanna 的授权状态请以原仓库为准；在公开或再分发前请先确认。
+本项目以 **GNU Affero General Public License v3.0（AGPL-3.0-only）** 发布，全文见 [LICENSE](LICENSE)，上游来源与许可证说明见 [NOTICE](NOTICE)。
+
+为什么不使用 MIT：
+
+- `kanna_connection_redive`（第一版）使用 GPL-3.0；
+- `kanna_connection_redive_2` 本身没有 LICENSE 文件，但它是第一版的衍生项目，按 GPL-3.0 的 copyleft 义务处理；
+- 协议/登录栈与 `pcrjjc2`（AGPL-3.0）同源；
+- `autopcr` 使用 CC BY-NC-SA 4.0，其 NonCommercial 条款与 AGPL 不兼容，因此本项目只把 autopcr 当参考，不直接并入其 `core/sdk` 代码。
+
+MIT 与上述 GPL/AGPL 代码不兼容，也不能覆盖 kanna_connection_redive_2 中其他贡献者的代码。AGPLv3 可以与 GPLv3 组合，并且与本项目“网络服务 + bot”的使用场景、以及 pcr-query 的许可证保持一致。
+
+以上为项目内的许可证说明，不构成法律意见；再分发前请自行确认上游贡献者的授权。
+

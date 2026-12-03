@@ -1,0 +1,42 @@
+pcr-account
+Copyright (C) 2026 pcr-account contributors
+
+本项目的账号层（lib/pcr_account）与协议层（lib/pcr_client）从
+kanna_connection_redive_2 抽取，并保留了该项目的账号模型、登录会话与
+游戏客户端实现。
+
+上游来源与许可证：
+
+- kanna_connection_redive（第一版，SonderXiaoming）
+  https://github.com/SonderXiaoming/kanna_connection_redive
+  GNU General Public License v3.0
+
+- kanna_connection_redive_2
+  https://github.com/SonderXiaoming/kanna_connection_redive_2
+  https://github.com/cofedream/kanna_connection_redive_2
+  仓库本身未声明 LICENSE；它是第一版的衍生项目，按 GPL-3.0 的 copyleft
+  义务处理。其贡献者包括 SonderXiaoming、zhengrf、cofedream、sparkfff 等。
+
+- pcrjjc2（协议/登录栈的同一实现来源之一）
+  https://github.com/cc004/pcrjjc2
+  GNU Affero General Public License v3.0
+
+- autopcr（仅作实现参考；本项目未直接引入其 core/datamgr）
+  https://github.com/cc004/autopcr
+  Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+  （CC BY-NC-SA 4.0）
+
+许可证选择说明：
+
+1. 本项目不使用 MIT。MIT 与上游的 GPL-3.0 / AGPL-3.0 代码不兼容，也不能
+   覆盖未声明许可证的 kanna_connection_redive_2 中其他贡献者的代码。
+2. 本项目以 GNU Affero General Public License v3.0（AGPL-3.0-only）发布。
+   AGPLv3 与 GPLv3 可以组合；AGPL 的网络交互条款也适合本项目的 bot 使用
+   场景，并与 pcr-query 的许可证保持一致。
+3. 如果后续把 autopcr 的代码（尤其是 CC BY-NC-SA 4.0 的 core/sdk 实现）
+   直接并入本项目，AGPL 与 CC BY-NC-SA 的 NonCommercial 条款存在冲突；
+   那部分代码必须保持独立、重写，或另行取得版权许可后再合并。
+
+以上为项目内的许可证说明，不构成法律意见。再分发或商用前，请自行确认所有
+上游贡献者的授权；如果维护者不是上游代码的唯一版权人，严格说还需要取得
+其他贡献者对 AGPL-3.0 发布的同意。如有版权异议，请联系仓库维护者。

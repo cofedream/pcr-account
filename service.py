@@ -1,4 +1,4 @@
-"""pcr账号 Hoshino 插件壳：只负责指令、消息和启动钩子。
+"""账号管理 Hoshino 插件壳：只负责指令、消息和启动钩子。
 
 核心逻辑都在 ``pcr_account`` 里；这个文件不直接碰数据库和游戏客户端。
 它同时负责注册进程级 ``AccountService`` 单例：其他插件通过
@@ -48,7 +48,7 @@ short_udid、udid和viewer_id也有提取器
 B服的uid和access_key也有提取器
 """
 
-sv = Service("pcr账号", help_=sv_help, visible=True, bundle="pcr账号")
+sv = Service("账号管理", help_=sv_help, visible=True, bundle="pcr账号")
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
 

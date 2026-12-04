@@ -7,7 +7,7 @@
 ```text
 pcr-account/
 ├── __init__.py          # Hoshino 插件入口：把 lib/ 加进 sys.path，再 import .service
-├── service.py           # Service("pcr账号") + 绑定/查看/切换默认/解绑/上传文件指令
+├── service.py           # Service("账号管理") + 绑定/查看/切换默认/解绑/上传文件指令
 ├── lib/
 │   ├── pcr_client/      # 纯协议层：B站 SDK 登录 + 游戏客户端（不 import bot 框架）
 │   └── pcr_account/     # 账号层：多账号、默认账号、续期、登录会话（不 import bot 框架）

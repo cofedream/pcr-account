@@ -2,56 +2,54 @@
 
 公主连结账号与登录核心。从 [kanna_connection_redive_2](https://github.com/SonderXiaoming/kanna_connection_redive_2) 的 `login.py` + `client/` + 账号 DAL 抽取而来，目标是让 **kanna / pcr-query / autopcr 适配层** 共用同一套账号与登录能力。
 
-仓库里有两个可独立使用的顶层包，外面套一个很薄的 Hoshino 插件壳：
+仓库里有两个可独立发布、独立安装的顶层包，外面套一个很薄的 Hoshino 插件壳：
 
 ```text
 pcr-account/
-├── __init__.py          # Hoshino 插件入口：把 lib/ 加进 sys.path，再 import .service
+├── __init__.py          # Hoshino 插件入口（壳）：只 import 已安装的 pcr_account
 ├── service.py           # Service("账号管理") + 绑定/查看/切换默认/解绑/上传文件指令
 ├── lib/
 │   ├── pcr_client/      # 纯协议层：B站 SDK 登录 + 游戏客户端（不 import bot 框架）
 │   └── pcr_account/     # 账号层：多账号、默认账号、续期、登录会话（不 import bot 框架）
-├── tests/               # pytest / unittest
-├── pyproject.toml       # 安装 pcr_client + pcr_account 两个包
+├── tests/               # pytest / unittest（含功能测试）
+├── pyproject.toml       # 打包 pcr-account 发行版（版本号唯一来源）
 └── requirements.txt
 ```
 
 > 为什么库放在 `lib/`：Hoshino 的插件加载器会把插件目录下每个带 `__init__.py` 的子包当成子插件导入。放在没有 `__init__.py` 的 `lib/` 里，既能 `import pcr_client`，又不会被重复导入成 `hoshino.modules.pcr_account.pcr_client`。
+>
+> 插件壳不再把 `lib/` 注入 `sys.path`，也不在 import 阶段改写 `PCR_ACCOUNT_DATA_DIR`；它和 kanna / pcr-query 一样，只 import **按版本安装好的** `pcr-account` 包。这样不会出现「venv 里装了一个版本、仓库目录里又跑另一份」的双来源问题。
 
 ## 安装
 
-### 作为 Hoshino 插件
+### 按版本安装（推荐）
+
+发版以 Git tag 为准（版本号见 `pyproject.toml`，当前为 `0.2.0`）：
 
 ```bash
+# 在 HoshinoBot（或任何消费方）的 venv 里：
+pip install "pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.2.0"
+```
+
+- **始终 pin 到 tag，不要写 `@main`**：tag 不可变，`pip freeze` 可复现；`@main` 还会遇到「版本号没变，pip 认为已满足不去拉新提交」的问题。
+- 需要 `pcr_client` 的插件（如 pcr-query）和需要 `pcr_account` 的插件（如 kanna）安装的是同一个 `pcr-account` 发行版，进程里只装一份。
+- 未安装时，其他插件 `from pcr_account import ...` 会直接 `ModuleNotFoundError`，而不是悄悄落到某个仓库副本上。
+- 后续如果发布到 PyPI，可以改用 `pcr-account==0.2.0`，语义相同。
+
+### 本地开发 / 作为 Hoshino 插件部署
+
+```bash
+# 在仓库根目录，本地开发用 editable：
+pip install -e ".[dev]"
+
+# 部署插件壳（Hoshino 侧）：
 cd HoshinoBot/hoshino/modules
-git clone <repo-url> pcr_account
+git clone <repo-url> pcr-account    # 或 symlink 到已有 checkout
 ```
 
-然后在 Hoshino 的 `config.py` 里把 `pcr_account` 加进 `MODULES_ON`：
-
-```python
-MODULES_ON = {
-    # ...
-    "pcr_account",
-}
-```
-
-插件入口会自动把 `lib/` 加到 `sys.path`，**不需要**先 `pip install` 就能加载。运行时依赖见 `requirements.txt`（httpx / msgpack / pycryptodome / loguru / SQLAlchemy / sqlmodel / aiosqlite）。
-
-> 如果**其他插件**也要 `from pcr_account import ...` 共享账号与登录缓存，建议仍然执行 `pip install -e`。插件壳的 `sys.path` 注入只在它自己被 import 之后生效，而 Hoshino 按插件名排序加载，先加载的插件顶层 import `pcr_account` 可能失败。
+然后在 Hoshino 的 `config.py` 里把插件目录名加进 `MODULES_ON`（与目录名一致，例如 `"pcr-account"`）。壳本身不携带依赖解析逻辑，**部署前必须先在 bot 的 venv 里按上面的方式装好某个版本的 `pcr-account`**；运行时依赖（httpx / msgpack / pycryptodome / loguru / SQLAlchemy / sqlmodel / aiosqlite）会随发行版一起安装。
 
 ### 作为库（pcr-query、独立脚本）
-
-```bash
-# 其他项目依赖本仓库时用仓库地址（写进 requirements 也用它）：
-pip install "pcr-account @ git+https://github.com/cofedream/pcr-account.git@main"
-
-# 本地开发需要改代码时再用 editable：
-pip install -e /path/to/pcr-account
-
-# 或者只装运行时依赖：
-pip install -r /path/to/pcr-account/requirements.txt
-```
 
 安装后可以直接：
 
@@ -62,10 +60,10 @@ from pcr_account import AccountService, AccountSettings
 
 ## 数据目录
 
-账号库、游戏版本缓存、过码 token 都不写在包目录里。默认：
+账号库、游戏版本缓存、过码 token 都不写在包目录里。默认放在 `~/.pcr_account`：
 
 ```text
-pcr_account/data/
+pcr_account/
 ├── pcr_account.db       # 账号库（account + refreshaccount 两张表）
 ├── token.json           # 可选：路路 / 怡宝过码 token
 └── version.txt          # 游戏版本号缓存，登录时自动更新
@@ -75,11 +73,11 @@ pcr_account/data/
 
 | 变量 | 作用 |
 | --- | --- |
-| `PCR_ACCOUNT_DATA_DIR` | 账号插件的数据目录 |
+| `PCR_ACCOUNT_DATA_DIR` | 账号插件的统一数据目录 |
 | `PCR_ACCOUNT_DB` | 账号库文件路径 |
 | `PCR_ACCOUNT_LEGACY_DB` | kanna 旧 `data.db` 路径，首次启动且新库为空时导入 |
 
-Hoshino 插件壳在 import 时会把 `PCR_ACCOUNT_DATA_DIR` 默认设为插件目录下的 `data/`；单独使用库时默认是 `~/.pcr_account`。**多个插件要共享账号库时，建议在部署环境里显式设置 `PCR_ACCOUNT_DATA_DIR`**，避免插件壳和库各自落到不同目录。
+插件壳不再在 import 时改写 `PCR_ACCOUNT_DATA_DIR`；**多个插件要共享账号库时，必须在部署环境里显式设置 `PCR_ACCOUNT_DATA_DIR`**（例如写在 HoshinoBot 的环境里），否则会各自落到 `~/.pcr_account`。
 
 `token.json` 沿用 kanna 的字段名：
 
@@ -309,13 +307,34 @@ pytest -q
 
 - 需要 Python >= 3.10。
 - `lib/` 下的 `pcr_client` / `pcr_account` 不 import hoshino / nonebot；测试里有隔离断言，新增代码别破坏它。
-- 测试不联网：登录、协议、过码都用 fake / mock 覆盖。
+- 默认测试不联网：登录、协议、过码都用 fake / mock 覆盖。
+- 真实功能测试单独一组，默认跳过：
+
+```bash
+# 本地 SQLite 账号生命周期（真实读写数据目录、重开进程恢复）
+PCR_ACCOUNT_FUNCTIONAL=1 pytest -m functional -q
+
+# 再加真实账号凭据时，会额外跑 B 服登录探活（不提供则自动跳过该用例）
+PCR_ACCOUNT_FUNCTIONAL=1 PCR_FUNCTIONAL_UID=... PCR_FUNCTIONAL_ACCESS_KEY=... \
+  pytest -m functional -q
+```
+
 - 单独跑某个文件：`pytest tests/test_runtime.py -q`。
 
-其他项目依赖本仓库时，**用仓库地址而不是相对路径**：
+### 版本与发布
+
+版本号只在 `pyproject.toml` 的 `[project] version` 维护；发版流程：
+
+1. 更新 `pyproject.toml` 的版本号（遵循 SemVer：破坏性改动升 minor、修复升 patch，0.x 阶段 minor 也可能不兼容），更新 `CHANGELOG.md`；
+2. `pytest -q` 与 `PCR_ACCOUNT_FUNCTIONAL=1 pytest -m functional -q` 通过；
+3. 提交并打 annotated tag：`git tag -a v0.2.0 -m "pcr-account 0.2.0"`；
+4. 推送 `main` 和 tag：`git push origin main --follow-tags`；
+5. 消费方按 tag 安装：`pip install "pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.2.0"`。
+
+其他项目依赖本仓库时，**用仓库地址 + 版本 tag，不要用相对路径或 `@main`**：
 
 ```text
-pcr-account @ git+https://github.com/cofedream/pcr-account.git@main
+pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.2.0
 ```
 
 本地开发需要改 pcr-account 时，再在目标项目的 venv 里用 `pip install -e /path/to/pcr-account` 覆盖；不要把 `-e ../pcr-account` 写进提交的依赖文件。

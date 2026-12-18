@@ -1,17 +1,16 @@
 """账号管理 Hoshino 插件壳：只负责指令、消息和启动钩子。
 
-核心逻辑都在 ``pcr_account`` 里；这个文件不直接碰数据库和游戏客户端。
-它同时负责注册进程级 ``AccountService`` 单例：其他插件通过
-``pcr_account.get_ready_service()`` 拿到同一个账号库、登录缓存和过码通知。
+核心逻辑都在安装好的 ``pcr_account`` 包里；这个文件不直接碰数据库和
+游戏客户端，也不在 import 阶段初始化单例或修改 ``PCR_ACCOUNT_DATA_DIR``。
+所有插件共享 ``pcr_account.runtime`` 的进程级 ``AccountService`` 单例，
+拿到同一个账号库、登录缓存和过码通知。
 出刀/竞技场监控的运行状态（原来的 ``run_group`` 和「缓存运行群」指令）
 不属于账号层，留在 kanna。
 """
 
 from __future__ import annotations
 
-import os
 import traceback
-from pathlib import Path
 
 import httpx
 from hoshino import Service
@@ -19,7 +18,6 @@ from hoshino.typing import CommandSession, CQEvent, HoshinoBot
 from nonebot import NoticeSession, logger, on_command, on_notice, on_startup
 
 from pcr_account import (
-    AccountSettings,
     configure_service,
     format_bind_success,
     split_default_flag,
@@ -50,26 +48,14 @@ B服的uid和access_key也有提取器
 
 sv = Service("账号管理", help_=sv_help, visible=True, bundle="pcr账号")
 
-PLUGIN_ROOT = Path(__file__).resolve().parent
-
-
-def _data_dir() -> Path:
-    override = os.environ.get("PCR_ACCOUNT_DATA_DIR")
-    if override:
-        return Path(override).expanduser()
-    return PLUGIN_ROOT / "data"
-
 
 async def _notify(qq_id: int, message: str) -> None:
     await private_send(qq_id, message)
 
 
-settings = AccountSettings.load(_data_dir())
-service = configure_service(settings, notifier=_notify)
-
-
 @on_startup
 async def init_database() -> None:
+    service = configure_service(notifier=_notify)
     imported = await service.init()
     if imported is not None:
         logger.info(
@@ -78,9 +64,11 @@ async def init_database() -> None:
         )
 
 
-async def _ensure_ready() -> None:
+async def _ensure_ready():
     # 启动钩子理论上已经建表；单测或热重载直接调指令时再兜底一次。
+    service = configure_service(notifier=_notify)
     await service.init()
+    return service
 
 
 @sv.on_fullmatch("绑定账号帮助", only_to_me=False)
@@ -111,6 +99,7 @@ async def bind_support(session: CommandSession):
         await session.send(sv_help)
         return
 
+    service = await _ensure_ready()
     try:
         outcome = await service.bind_by_password(
             qq_id, content[1], content[2], want_default
@@ -140,6 +129,7 @@ async def bind_support_b(session: CommandSession):
             "如果你想用B站帐密绑定，请发送【绑定账号 账号 密码】"
         )
         return
+    service = await _ensure_ready()
     try:
         outcome = await service.bind_by_access_key(
             qq_id, uid, access_key, want_default
@@ -165,6 +155,7 @@ async def bind_support_qu(session: CommandSession):
     else:
         await session.send(sv_help)
         return
+    service = await _ensure_ready()
     try:
         outcome = await service.bind_by_channel(
             qq_id, content[1], token, want_default
@@ -187,6 +178,7 @@ async def bind_support_tw(session: CommandSession):
     short_udid = content[1]
     udid = content[2]
     view_id = int(content[3])
+    service = await _ensure_ready()
     try:
         outcome = await service.bind_by_tw(
             qq_id, short_udid, udid, view_id, want_default
@@ -199,13 +191,13 @@ async def bind_support_tw(session: CommandSession):
 
 @sv.on_fullmatch("查看绑定账号", "查询绑定账号")
 async def view_bound_account(bot: HoshinoBot, ev: CQEvent):
-    await _ensure_ready()
+    service = await _ensure_ready()
     await bot.send(ev, await service.list_text(ev.user_id))
 
 
 @sv.on_prefix("解绑账号", "删除绑定账号")
 async def unbind_bound_account(bot: HoshinoBot, ev: CQEvent):
-    await _ensure_ready()
+    service = await _ensure_ready()
     await bot.send(
         ev, await service.unbind_text(ev.user_id, ev.message.extract_plain_text())
     )
@@ -213,7 +205,7 @@ async def unbind_bound_account(bot: HoshinoBot, ev: CQEvent):
 
 @sv.on_prefix("切换默认账号", "设定默认账号", "设为默认账号")
 async def switch_default_account(bot: HoshinoBot, ev: CQEvent):
-    await _ensure_ready()
+    service = await _ensure_ready()
     await bot.send(
         ev,
         await service.switch_default_text(
@@ -224,13 +216,13 @@ async def switch_default_account(bot: HoshinoBot, ev: CQEvent):
 
 @on_command("查看绑定账号", aliases=("查询绑定账号",))
 async def view_bound_account_private(session: CommandSession):
-    await _ensure_ready()
+    service = await _ensure_ready()
     await session.send(await service.list_text(session.ctx.user_id))
 
 
 @on_command("解绑账号", aliases=("删除绑定账号",))
 async def unbind_bound_account_private(session: CommandSession):
-    await _ensure_ready()
+    service = await _ensure_ready()
     args = session.current_arg_text or ""
     await session.send(await service.unbind_text(session.ctx.user_id, args))
 
@@ -240,7 +232,7 @@ async def unbind_bound_account_private(session: CommandSession):
     aliases=("设定默认账号", "设为默认账号"),
 )
 async def switch_default_account_private(session: CommandSession):
-    await _ensure_ready()
+    service = await _ensure_ready()
     args = session.current_arg_text or ""
     await session.send(await service.switch_default_text(session.ctx.user_id, args))
 
@@ -255,7 +247,7 @@ async def qu_bind(session: NoticeSession):
         return
 
     qq_id = session.ctx.user_id
-    await _ensure_ready()
+    service = await _ensure_ready()
     async with httpx.AsyncClient() as client:
         res = await client.get(url=file["url"])
     try:

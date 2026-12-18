@@ -19,6 +19,8 @@ kanna 等业务插件只需 ``from pcr_account import AccountService``。
         await store.close()
 """
 
+from importlib.metadata import PackageNotFoundError, version as _dist_version
+
 from .errors import AccountError, BindError, NoAccountError, SessionTakenOverError
 from .models import Account, RefreshAccount
 from .playerprefs import parse_playerprefs
@@ -51,7 +53,13 @@ from .texts import (
     split_default_flag,
 )
 
+try:
+    __version__ = _dist_version("pcr-account")
+except PackageNotFoundError:  # 源码目录直接运行（未安装）时的兜底
+    __version__ = "0.0.0+unknown"
+
 __all__ = [
+    "__version__",
     "Account",
     "AccountError",
     "AccountService",

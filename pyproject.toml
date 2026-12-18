@@ -29,3 +29,6 @@ packages = ["pcr_client", "pcr_account"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "functional: 联网/真实凭据功能测试（设置 PCR_ACCOUNT_FUNCTIONAL=1 后运行）",
+]

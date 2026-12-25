@@ -24,17 +24,17 @@ pcr-account/
 
 ### 按版本安装（推荐）
 
-发版以 Git tag 为准（版本号见 `pyproject.toml`，当前为 `0.2.0`）：
+发版以 Git tag 为准（版本号见 `pyproject.toml`，当前为 `0.3.0`）：
 
 ```bash
 # 在 HoshinoBot（或任何消费方）的 venv 里：
-pip install "pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.2.0"
+pip install "pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.3.0"
 ```
 
 - **始终 pin 到 tag，不要写 `@main`**：tag 不可变，`pip freeze` 可复现；`@main` 还会遇到「版本号没变，pip 认为已满足不去拉新提交」的问题。
 - 需要 `pcr_client` 的插件（如 pcr-query）和需要 `pcr_account` 的插件（如 kanna）安装的是同一个 `pcr-account` 发行版，进程里只装一份。
 - 未安装时，其他插件 `from pcr_account import ...` 会直接 `ModuleNotFoundError`，而不是悄悄落到某个仓库副本上。
-- 后续如果发布到 PyPI，可以改用 `pcr-account==0.2.0`，语义相同。
+- 后续如果发布到 PyPI，可以改用 `pcr-account==0.3.0`，语义相同。
 
 ### 本地开发 / 作为 Hoshino 插件部署
 
@@ -430,14 +430,14 @@ PCR_ACCOUNT_FUNCTIONAL=1 PCR_FUNCTIONAL_UID=... PCR_FUNCTIONAL_ACCESS_KEY=... \
 
 1. 更新 `pyproject.toml` 的版本号（遵循 SemVer：破坏性改动升 minor、修复升 patch，0.x 阶段 minor 也可能不兼容），更新 `CHANGELOG.md`；
 2. `pytest -q` 与 `PCR_ACCOUNT_FUNCTIONAL=1 pytest -m functional -q` 通过；
-3. 提交并打 annotated tag：`git tag -a v0.2.0 -m "pcr-account 0.2.0"`；
+3. 提交并打 annotated tag：`git tag -a v0.3.0 -m "pcr-account 0.3.0"`；
 4. 推送 `main` 和 tag：`git push origin main --follow-tags`；
-5. 消费方按 tag 安装：`pip install "pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.2.0"`。
+5. 消费方按 tag 安装：`pip install "pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.3.0"`。
 
 其他项目依赖本仓库时，**用仓库地址 + 版本 tag，不要用相对路径或 `@main`**：
 
 ```text
-pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.2.0
+pcr-account @ git+https://github.com/cofedream/pcr-account.git@v0.3.0
 ```
 
 本地开发需要改 pcr-account 时，再在目标项目的 venv 里用 `pip install -e /path/to/pcr-account` 覆盖；不要把 `-e ../pcr-account` 写进提交的依赖文件。
@@ -466,7 +466,7 @@ pytest -q
 1. kanna 改成 `from pcr_account import ...`，删掉自己的 `login.py`、`client/` 和账号表
    （已完成；kanna 的业务库仍保留会战/竞技场/BOX/成员等表）；
 2. pcr-query 改用 `pcr_client`（已完成，见 pcr-query 仓库的 `game/client.py`）；
-3. autopcr 适配层：只从 `pcr_account` 取凭据，保留 autopcr 自己的 `pcrclient` / `datamgr`；
+3. autopcr 适配层：账号凭据与游戏登录会话统一来自 `pcr_account`，autopcr 保留自己的 `pcrclient` / `datamgr`（已完成；共享登录会话见 ADR 0001/0003/0004）；
 4. 等 API 稳定后再考虑把 `pcr_client` 拆成独立仓库/独立发行版。
 
 ## License

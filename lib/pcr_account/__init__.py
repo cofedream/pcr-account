@@ -6,6 +6,10 @@ kanna 等业务插件只需 ``from pcr_account import AccountService``。
 同一个进程里多个插件要共享账号库和登录缓存时，用 ``get_ready_service()``
 取进程级单例，不要各自 ``AccountService(...)``。
 
+B服 / 渠道服的**共享登录会话**由 ``AccountService`` 实例持有
+（``service.shared_sessions``）；外部客户端可用 ``SharedSessions`` 的
+``request`` / ``login`` 在锁内采用/发布会话，不依赖 ``BCRClient``。
+
 低层 API 也可以单独用：
 
     from pcr_account import AccountStore, ClientSession
@@ -27,6 +31,15 @@ from .playerprefs import parse_playerprefs
 from .service import AccountService, BindOutcome, PlayerPrefsOutcome
 from .session import ClientSession, rebind_hint
 from .settings import AccountSettings
+from .shared_session import (
+    SESSION_HEADER_NAMES,
+    SharedSessionKey,
+    SharedSessionLease,
+    SharedSessionLink,
+    SharedSessionState,
+    SharedSessions,
+    expires_at_from_daily_reset,
+)
 from .runtime import (
     close_service,
     configure_service,
@@ -72,9 +85,16 @@ __all__ = [
     "NoAccountError",
     "PlayerPrefsOutcome",
     "RefreshAccount",
+    "SESSION_HEADER_NAMES",
     "SessionTakenOverError",
+    "SharedSessionKey",
+    "SharedSessionLease",
+    "SharedSessionLink",
+    "SharedSessionState",
+    "SharedSessions",
     "close_service",
     "configure_service",
+    "expires_at_from_daily_reset",
     "format_account_list",
     "format_bind_success",
     "format_default_done",

@@ -168,6 +168,55 @@ class SharedBCRClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(snapshot.invalidated)
         self.assertEqual(snapshot.headers["REQUEST-ID"], "req-after-coin-error")
 
+    async def test_clan_battle_top_coin_error_logs_warning_not_error(self):
+        class PlainClanBattleTopRequest(ClanBattleTopRequest):
+            @property
+            def crypted(self) -> bool:
+                return False
+
+        http = RecordingHttp(
+            {
+                "data_headers": {"result_code": 1},
+                "data": {
+                    "server_error": {
+                        "status": 3,
+                        "message": "发生了错误。\\n回到标题界面。",
+                    }
+                },
+            }
+        )
+        client = make_client(http)
+        client.bind_shared_session(self.shared.attach(self.key))
+
+        with patch("pcr_client.apiclient.logger") as log:
+            with self.assertRaises(ApiException):
+                await client.callapi(
+                    PlainClanBattleTopRequest(
+                        clan_id=1, current_clan_battle_coin=123
+                    )
+                )
+
+        log.warning.assert_called_once()
+        self.assertIn("business error", log.warning.call_args.args[0])
+        log.error.assert_not_called()
+
+    async def test_session_error_still_logs_error(self):
+        http = RecordingHttp(
+            {
+                "data_headers": {"result_code": 201},
+                "data": {"server_error": {"message": "session error", "status": 201}},
+            }
+        )
+        client = make_client(http)
+        client.bind_shared_session(self.shared.attach(self.key))
+
+        with patch("pcr_client.apiclient.logger") as log:
+            with self.assertRaises(SessionExpiredError):
+                await client.callapi(SourceIniGetMaintenanceStatusRequest())
+
+        log.error.assert_called_once()
+        log.warning.assert_not_called()
+
     async def test_all_takeover_signals_mark_shared_session_invalidated(self):
         cases = [
             ("code-4", {"result_code": 4}, "会话已过期"),

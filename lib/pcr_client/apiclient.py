@@ -288,18 +288,31 @@ class BCRClient(BaseClient):
 
                     if "server_error" in data:
                         data = data["server_error"]
-                        logger.error(f"pcrclient: {request.url} api failed {data}")
                         result_code = data_headers["result_code"]
                         status = data.get("status")
-                        if is_session_expired(
+                        session_expired = is_session_expired(
                             result_code, status, data.get("message", "")
-                        ):
-                            # 有些 API 会用这个响应表达业务错误（如 clan_battle/top
-                            # 行会币数过旧），不能直接当成顶号让共享会话失效；交给
-                            # 调用方刷新数据后重试，若确实被顶号，后续请求会再次判定。
-                            if getattr(
+                        )
+                        # 有些 API 会用「会话失效」的响应表达业务错误（如
+                        # clan_battle/top 行会币数过旧）。这类预期业务错误由调用方
+                        # 刷新数据后重试，只记 WARNING；真实会话失效仍记 ERROR。
+                        expected_business_error = session_expired and bool(
+                            getattr(
                                 request, "session_error_may_be_business", False
-                            ):
+                            )
+                        )
+                        if expected_business_error:
+                            logger.warning(
+                                f"pcrclient: {request.url} api business error {data}"
+                            )
+                        else:
+                            logger.error(
+                                f"pcrclient: {request.url} api failed {data}"
+                            )
+                        if session_expired:
+                            # 不能把这类业务错误当成顶号让共享会话失效；交给调用方
+                            # 刷新数据后重试，若确实被顶号，后续请求会再次判定。
+                            if expected_business_error:
                                 raise ApiException(
                                     data["message"],
                                     data_headers,

@@ -49,6 +49,21 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         # 另一个插件拿到的是同一个对象，也就看到同一份已登录客户端。
         self.assertIs(get_service().session.cache[(1001, 0)].client, client)
 
+    async def test_singleton_shares_the_shared_login_session(self):
+        service = configure_service(self.settings())
+        key = service.shared_sessions.key(1001, 0)
+        async with service.shared_sessions.login(key) as lease:
+            lease.publish({"SID": "sid", "REQUEST-ID": "req"}, viewer_id=1001)
+
+        # 另一个插件拿到同一个单例，看到同一份共享登录会话，不需要再登录。
+        other = await get_ready_service()
+        self.assertIs(other.shared_sessions, service.shared_sessions)
+        snapshot = other.shared_sessions.snapshot(1001, 0)
+        self.assertEqual(snapshot.headers["SID"], "sid")
+        self.assertTrue(other.shared_sessions.is_valid(1001, 0))
+        account = Account(user_id=123, platform=0, viewer_id=1001)
+        self.assertEqual(other.shared_session(account).headers["REQUEST-ID"], "req")
+
     async def test_singleton_shares_the_account_store(self):
         service = configure_service(self.settings())
         await service.init()

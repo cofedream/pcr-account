@@ -57,6 +57,19 @@ class BaseClient:
         # 服务端返回「会话失效」（result_code 201）后置为 True。登录会话层
         # 据此判断「被顶号」，避免自动重登把正在游戏的玩家踢下线。
         self.session_invalid: bool = False
+        # 可选的共享登录会话钩子（见 ``pcr_account.SharedSessions.attach``）。
+        # 绑定后，``BCRClient.callapi`` 会在共享锁内采用/发布会话头；不绑定
+        # 时行为与独立客户端完全一致。
+        self._shared_session = None
+
+    def bind_shared_session(self, link) -> None:
+        """绑定共享登录会话的请求钩子；传 ``None`` 解绑。
+
+        ``link`` 只需要提供 ``request()``，返回一个异步上下文管理器，进入后
+        得到带 ``adopt(headers)`` / ``publish(headers, ...)`` / ``invalidate()``
+        的租约（``pcr_account.SharedSessionLink`` 即满足）。
+        """
+        self._shared_session = link
 
     def set_platform(self, platform: int):
         self.headers["PLATFORM-ID"] = platform

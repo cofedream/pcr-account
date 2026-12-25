@@ -6,6 +6,7 @@ import time
 import traceback
 from base64 import b64encode
 from collections import deque
+from contextlib import nullcontext
 from hashlib import md5, sha1
 from json import loads
 from typing import List, Optional, Tuple, Union
@@ -228,69 +229,85 @@ class BCRClient(BaseClient):
         return aes.encrypt(pad(packb(data, use_bin_type=False), 16)) + key
 
     async def callapi(self, request: RequestBase) -> Union[dict, Tuple[dict, dict]]:
+        link = self._shared_session
+        scope = link.request() if link is not None else nullcontext()
         try:
             api_root = self.apiroot_manager.select_best_server()
             async with self.call_lock:
-                key = BCRClient.createkey()
-                if self.viewer_id is not None:
-                    request.viewer_id = (
-                        b64encode(self.encrypt(str(self.viewer_id), key))
-                        if request.crypted
-                        else str(self.viewer_id)
+                async with scope as lease:
+                    if lease is not None:
+                        # 采用共享登录会话当前的会话头与 viewer_id
+                        lease.adopt(self.headers)
+                        if lease.viewer_id is not None:
+                            self.viewer_id = lease.viewer_id
+                    key = BCRClient.createkey()
+                    if self.viewer_id is not None:
+                        request.viewer_id = (
+                            b64encode(self.encrypt(str(self.viewer_id), key))
+                            if request.crypted
+                            else str(self.viewer_id)
+                        )
+                    resp = await self.client.post(
+                        api_root + request.url,
+                        data=(
+                            self.pack(request.dict(by_alias=True), key)
+                            if request.crypted
+                            else request.json(by_alias=True).encode("utf8")
+                        ),
+                        headers=self.headers,
                     )
-                resp = await self.client.post(
-                    api_root + request.url,
-                    data=(
-                        self.pack(request.dict(by_alias=True), key)
+                    resp.raise_for_status()
+                    response_time = resp.elapsed.total_seconds()
+                    self.apiroot_manager.record_response_time(api_root, response_time)
+                    orginal_response = resp.content
+                    format_response = BCRClient.no_null_key(
+                        self.unpack(orginal_response)[0]
                         if request.crypted
-                        else request.json(by_alias=True).encode("utf8")
-                    ),
-                    headers=self.headers,
-                )
-                resp.raise_for_status()
-                response_time = resp.elapsed.total_seconds()
-                self.apiroot_manager.record_response_time(api_root, response_time)
-                orginal_response = resp.content
-                format_response = BCRClient.no_null_key(
-                    self.unpack(orginal_response)[0]
-                    if request.crypted
-                    else loads(orginal_response)
-                )
+                        else loads(orginal_response)
+                    )
 
-                data_headers = format_response["data_headers"]
+                    data_headers = format_response["data_headers"]
 
-                if "sid" in data_headers and data_headers["sid"] != "":
-                    t = md5()
-                    t.update((data_headers["sid"] + "c!SID!n").encode("utf8"))
-                    self.headers["SID"] = t.hexdigest()
+                    if "sid" in data_headers and data_headers["sid"] != "":
+                        t = md5()
+                        t.update((data_headers["sid"] + "c!SID!n").encode("utf8"))
+                        self.headers["SID"] = t.hexdigest()
 
-                if "request_id" in data_headers:
-                    self.headers["REQUEST-ID"] = data_headers["request_id"]
+                    if "request_id" in data_headers:
+                        self.headers["REQUEST-ID"] = data_headers["request_id"]
 
-                data = format_response["data"]
+                    if lease is not None:
+                        # 响应里的新会话头立即回写；业务错误只要带了新头也要
+                        # 回写，会话失效稍后再标记 invalidated。
+                        lease.publish(self.headers, replace=True)
 
-                if not data:
-                    raise NoneResponseError(format_response)
+                    data = format_response["data"]
 
-                if "server_error" in data:
-                    data = data["server_error"]
-                    logger.error(f"pcrclient: {request.url} api failed {data}")
-                    result_code = data_headers["result_code"]
-                    status = data.get("status")
-                    if is_session_expired(
-                        result_code, status, data.get("message", "")
-                    ):
-                        # 会话失效（被顶号/超时）。标记在客户端上，会话层据此
-                        # 拒绝自动重登，把「是否顶号」的决定权交给调用方。
-                        self.session_invalid = True
-                        raise SessionExpiredError(
+                    if not data:
+                        raise NoneResponseError(format_response)
+
+                    if "server_error" in data:
+                        data = data["server_error"]
+                        logger.error(f"pcrclient: {request.url} api failed {data}")
+                        result_code = data_headers["result_code"]
+                        status = data.get("status")
+                        if is_session_expired(
+                            result_code, status, data.get("message", "")
+                        ):
+                            # 会话失效（被顶号/超时）。标记在客户端上，会话层据此
+                            # 拒绝自动重登，把「是否顶号」的决定权交给调用方；
+                            # 同时也把共享登录会话标成失效，其他插件快速失败。
+                            self.session_invalid = True
+                            if lease is not None:
+                                lease.invalidate()
+                            raise SessionExpiredError(
+                                data["message"], data_headers, result_code, status=status
+                            )
+                        raise ApiException(
                             data["message"], data_headers, result_code, status=status
                         )
-                    raise ApiException(
-                        data["message"], data_headers, result_code, status=status
-                    )
 
-                return (data, data_headers) if request.header else data
+                    return (data, data_headers) if request.header else data
         except ApiException:
             raise
         except binascii.Error:

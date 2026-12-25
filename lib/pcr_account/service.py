@@ -33,6 +33,7 @@ from .models import Account, RefreshAccount
 from .playerprefs import parse_playerprefs
 from .session import ClientSession, _dump
 from .settings import AccountSettings
+from .shared_session import SharedSessionState, SharedSessions
 from .store import AccountStore, LegacyImportResult
 from .texts import (
     format_account_list,
@@ -86,6 +87,15 @@ class AccountService:
         self.notifier = notifier
         self.store = store or AccountStore(self.settings.db_path)
         self.session = session or ClientSession(self.store, notifier=notifier)
+        shared = getattr(self.session, "shared_sessions", None)
+        if shared is None:
+            shared = SharedSessions()
+            try:
+                setattr(self.session, "shared_sessions", shared)
+            except Exception:  # pragma: no cover - 只读的自定义会话对象
+                pass
+        #: 这个 ``AccountService`` 实例持有的共享登录会话；独立创建的实例互不共享。
+        self.shared_sessions = shared
         self._initialized = False
 
         options = {
@@ -123,6 +133,7 @@ class AccountService:
 
     async def close(self) -> None:
         self.session.clear()
+        self.shared_sessions.clear()
         await self.store.close()
 
     # ------------------------------------------------------------ 查询
@@ -157,10 +168,26 @@ class AccountService:
     async def query(self, account: Account, is_force: bool = False):
         """返回已登录的客户端；``is_force=True`` 表示显式顶号重登。
 
-        默认路径复用进程内缓存；会话被顶号时抛 ``SessionTakenOverError``，
+        默认路径复用进程内缓存和共享登录会话（B服/渠道服）；共享会话有效时
+        直接采用，不重新登录。会话被顶号时抛 ``SessionTakenOverError``，
         不会自动重登把正在游戏的玩家踢下线。
         """
         return await self.session.query(account, is_force)
+
+    def shared_session(self, account: Account) -> Optional[SharedSessionState]:
+        """只读读取账号的共享登录会话快照；不触发登录。
+
+        台服、以及还没有共享会话时返回 ``None``。后台只读判断可以用它判断
+        会话是否有效（``snapshot.is_valid()``）或是否已被顶号失效。
+        """
+        getter = getattr(self.session, "shared_session", None)
+        if getter is not None:
+            return getter(account)
+        if account.platform == Platform.tw_id.value:
+            return None
+        if account.viewer_id is None:
+            return None
+        return self.shared_sessions.snapshot(account.viewer_id, account.platform)
 
     async def verify_account(self, account: Account) -> bool:
         """拉一次 index，成功则把游戏昵称写回账号。"""

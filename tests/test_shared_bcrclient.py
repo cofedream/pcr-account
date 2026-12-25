@@ -18,7 +18,10 @@ from pcr_client import (
     Platform,
     SessionExpiredError,
 )
-from pcr_client.request import SourceIniGetMaintenanceStatusRequest
+from pcr_client.request import (
+    ClanBattleTopRequest,
+    SourceIniGetMaintenanceStatusRequest,
+)
 
 
 def future() -> int:
@@ -127,6 +130,43 @@ class SharedBCRClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(client.session_invalid)
         self.assertTrue(self.shared.snapshot(111, 0).invalidated)
+
+    async def test_clan_battle_top_coin_error_does_not_invalidate_shared_session(self):
+        # /clan_battle/top 在行会币数过旧时会返回 status 3 /「回到标题界面」，
+        # 这是业务错误；不能让共享会话以「被顶号」为由永久失效。
+        class PlainClanBattleTopRequest(ClanBattleTopRequest):
+            @property
+            def crypted(self) -> bool:
+                return False
+
+        http = RecordingHttp(
+            {
+                "data_headers": {
+                    "result_code": 1,
+                    "sid": "sid-after-coin-error",
+                    "request_id": "req-after-coin-error",
+                },
+                "data": {
+                    "server_error": {
+                        "status": 3,
+                        "message": "发生了错误。\\n回到标题界面。",
+                    }
+                },
+            }
+        )
+        client = make_client(http)
+        client.bind_shared_session(self.shared.attach(self.key))
+
+        with self.assertRaises(ApiException) as ctx:
+            await client.callapi(
+                PlainClanBattleTopRequest(clan_id=1, current_clan_battle_coin=123)
+            )
+
+        self.assertNotIsInstance(ctx.exception, SessionExpiredError)
+        self.assertFalse(client.session_invalid)
+        snapshot = self.shared.snapshot(111, 0)
+        self.assertFalse(snapshot.invalidated)
+        self.assertEqual(snapshot.headers["REQUEST-ID"], "req-after-coin-error")
 
     async def test_all_takeover_signals_mark_shared_session_invalidated(self):
         cases = [

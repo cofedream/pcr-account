@@ -1,5 +1,5 @@
 import random
-from typing import List
+from typing import ClassVar, List
 
 try:
     from pydantic.v1 import BaseModel
@@ -10,6 +10,11 @@ except ImportError:
 class RequestBase(BaseModel):
     viewer_id: str = None
     tw_server_id: str = None  # 台湾需要
+
+    #: 该请求可能用「会话失效」的响应表达业务错误（例如 clan_battle/top 在
+    #: 行会币数过旧时会返回 status 3 /「回到标题界面」）。为 True 时，
+    #: 客户端不把它当成顶号去让共享登录会话失效，交给调用方刷新数据后重试。
+    session_error_may_be_business: ClassVar[bool] = False
 
     @property
     def header(self) -> bool:
@@ -92,6 +97,7 @@ class ClanBattleTopRequest(RequestBase):
     is_first: int = 0
     clan_id: int = None
     current_clan_battle_coin: int = None
+    session_error_may_be_business: ClassVar[bool] = True
 
     @property
     def url(self) -> str:

@@ -294,6 +294,18 @@ class BCRClient(BaseClient):
                         if is_session_expired(
                             result_code, status, data.get("message", "")
                         ):
+                            # 有些 API 会用这个响应表达业务错误（如 clan_battle/top
+                            # 行会币数过旧），不能直接当成顶号让共享会话失效；交给
+                            # 调用方刷新数据后重试，若确实被顶号，后续请求会再次判定。
+                            if getattr(
+                                request, "session_error_may_be_business", False
+                            ):
+                                raise ApiException(
+                                    data["message"],
+                                    data_headers,
+                                    result_code,
+                                    status=status,
+                                )
                             # 会话失效（被顶号/超时）。标记在客户端上，会话层据此
                             # 拒绝自动重登，把「是否顶号」的决定权交给调用方；
                             # 同时也把共享登录会话标成失效，其他插件快速失败。

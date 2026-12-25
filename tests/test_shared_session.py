@@ -345,6 +345,123 @@ class SharedSessionsTests(unittest.IsolatedAsyncioTestCase):
         snapshot = self.shared.snapshot(111, 0)
         self.assertEqual(snapshot.headers["SID"], "new")
 
+    async def test_pending_and_formal_logins_are_serialized(self):
+        """临时键登录期间，正式键登录必须等它发布完再检查，不能并发登录。"""
+        pending = self.shared.pending_key(0, "uid")
+        order = []
+        pending_entered = asyncio.Event()
+        release_pending = asyncio.Event()
+
+        async def pending_login():
+            async with self.shared.login(pending) as lease:
+                pending_entered.set()
+                await release_pending.wait()
+                lease.publish(
+                    session_headers("sid-pending"),
+                    viewer_id=111,
+                    expires_at=future(),
+                )
+                order.append("pending-publish")
+
+        async def formal_login():
+            async with self.shared.login(self.key) as lease:
+                order.append("formal-enter")
+                if lease.session is not None and lease.session.is_valid():
+                    return
+                order.append("formal-login")
+                lease.publish(
+                    session_headers("sid-formal"),
+                    viewer_id=111,
+                    expires_at=future(),
+                )
+
+        first = asyncio.create_task(pending_login())
+        await pending_entered.wait()
+        second = asyncio.create_task(formal_login())
+        await asyncio.sleep(0.02)
+        # 临时键登录持有登录权时，正式键登录不得并发进入或发布。
+        self.assertEqual(order, [])
+        self.assertFalse(second.done())
+
+        release_pending.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
+
+        # 正式键登录等到临时键发布会话后直接复用，不发生第二次登录。
+        self.assertEqual(order, ["pending-publish", "formal-enter"])
+        snapshot = self.shared.snapshot(111, 0)
+        self.assertEqual(snapshot.headers["SID"], "sid-pending")
+
+    async def test_record_does_not_overwrite_newer_session_headers(self):
+        async with self.shared.login(self.key) as lease:
+            lease.publish(
+                session_headers("sid-new"), viewer_id=111, expires_at=future()
+            )
+
+        result = self.shared.record(
+            self.key,
+            session_headers("sid-old"),
+            viewer_id=111,
+            expires_at=future(),
+        )
+
+        snapshot = self.shared.snapshot(111, 0)
+        self.assertEqual(snapshot.headers["SID"], "sid-new")
+        self.assertIsNotNone(result)
+
+    async def test_record_preserves_invalidated_by_default(self):
+        async with self.shared.login(self.key) as lease:
+            lease.publish(
+                session_headers("sid-1"), viewer_id=111, expires_at=future()
+            )
+        async with self.shared.login(self.key) as lease:
+            lease.invalidate()
+
+        self.shared.record(
+            self.key,
+            session_headers("sid-1"),
+            viewer_id=111,
+            expires_at=future(),
+        )
+
+        self.assertTrue(self.shared.snapshot(111, 0).invalidated)
+
+    async def test_forget_pending_only_clears_the_pending_key(self):
+        pending = self.shared.pending_key(0, "uid")
+        async with self.shared.login(pending) as lease:
+            lease.publish(
+                session_headers("sid-1"), viewer_id=111, expires_at=future()
+            )
+
+        self.shared.forget(pending)
+
+        snapshot = self.shared.snapshot(111, 0)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot.headers["SID"], "sid-1")
+        self.assertIsNone(self.shared.snapshot_key(pending))
+
+    async def test_clear_releases_idle_locks_and_login_depth(self):
+        async with self.shared.login(self.key) as lease:
+            lease.publish(
+                session_headers("sid-1"), viewer_id=111, expires_at=future()
+            )
+
+        self.shared.clear()
+
+        self.assertEqual(self.shared._locks, {})
+        self.assertEqual(self.shared._login_depth, {})
+
+    async def test_forget_drops_idle_lock_for_key(self):
+        pending = self.shared.pending_key(0, "uid")
+        async with self.shared.request(pending) as lease:
+            lease.publish(
+                {"SID": "sid-1"}, viewer_id=111, expires_at=future()
+            )
+
+        self.shared.forget(pending)
+
+        self.assertNotIn(pending, self.shared._locks)
+        self.assertNotIn(pending, self.shared._redirects)
+
 
 if __name__ == "__main__":
     unittest.main()

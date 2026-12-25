@@ -10,6 +10,9 @@
 - 每个会话有一把可重入的异步锁。请求在锁内「采用 → 发送 → 发布」；登录
   在锁内「检查 → 登录 → 发布」。同一个登录任务里的嵌套请求可以重入锁，
   不会自锁。
+- 登录权还按服务器串行（同一服务器同一时刻只有一次登录）。登录前
+  ``viewer_id`` 未知，临时键无法提前对应到正式键；按服务器串行后，临时键
+  登录与正式键登录不会并发，后拿到登录权的一方会重新检查是否已有有效会话。
 - 锁内正在登录时，嵌套请求只参与串行，不采用/发布中间状态；登录结果由
   获得登录权的一方在最后一次性发布。这样登录失败不会把共享会话误标为
   有效。
@@ -61,7 +64,7 @@ _UNSET: Any = object()
 def expires_at_from_daily_reset(value: object) -> Optional[int]:
     """把 ``LoadIndex.daily_reset_time`` 转成共享会话的 ``expires_at``。
 
-    已经过去的时间视为「未知」，避免登录后立刻又被判定为过期重登。
+    已经过去的时间视为「未知」，避免登录后立刻又被判定为过期而再次登录。
     """
     try:
         expires_at = int(value)  # type: ignore[arg-type]
@@ -150,13 +153,18 @@ class _ReentrantAsyncLock:
         self._lock = asyncio.Lock()
         self._owner: Optional[asyncio.Task] = None
         self._depth = 0
+        self._waiters = 0
 
     async def acquire(self) -> None:
         task = asyncio.current_task()
         if task is not None and self._owner is task:
             self._depth += 1
             return
-        await self._lock.acquire()
+        self._waiters += 1
+        try:
+            await self._lock.acquire()
+        finally:
+            self._waiters -= 1
         self._owner = task
         self._depth = 1
 
@@ -168,6 +176,11 @@ class _ReentrantAsyncLock:
         if self._depth == 0:
             self._owner = None
             self._lock.release()
+
+    @property
+    def in_use(self) -> bool:
+        """是否有任务持有或正在等待这把锁；清理内部表时只看空闲的锁。"""
+        return self._owner is not None or self._waiters > 0
 
 
 def _select_session_headers(headers: Mapping[str, object]) -> Dict[str, str]:
@@ -192,14 +205,17 @@ class SharedSessionLease:
         state: Optional[SharedSessionState],
         *,
         kind: str,
-        detached: bool = False,
+        login_nested: bool = False,
     ) -> None:
         self._sessions = sessions
         self._key = key
         self._state = state
         self._kind = kind
         # 登录过程中同一任务的嵌套请求：只参与串行，不采用/发布中间状态。
-        self._detached = detached
+        self._login_nested = login_nested
+        # 进入租约时的全局发布序号：临时键发布 viewer_id 时据此判断正式键
+        # 是否在本次登录期间已经被更新的登录发布过。
+        self._start_seq = sessions._sequence
 
     @property
     def key(self) -> SharedSessionKey:
@@ -235,7 +251,7 @@ class SharedSessionLease:
         只覆盖共享会话负责的会话头；``target`` 里其它请求头保持不变。
         登录过程中的嵌套请求没有可采用的共享状态。
         """
-        if self._detached or self._state is None:
+        if self._login_nested or self._state is None:
             return
         for name in SESSION_HEADER_NAMES:
             value = self._state.headers.get(name)
@@ -262,7 +278,7 @@ class SharedSessionLease:
         - 登录过程中同一任务的嵌套请求不会发布中间状态；旧请求在更新的登录
           发布后也不会覆盖新会话。
         """
-        if self._detached:
+        if self._login_nested:
             return self.session
         state = self._target(create=True)
         if state is None:
@@ -282,12 +298,19 @@ class SharedSessionLease:
             clear_invalidated = self._kind == "login"
         if clear_invalidated:
             state.invalidated = False
-        self._merge_pending(state)
-        return state.copy()
+        if self._key.is_pending and state.viewer_id is not None:
+            result = self._merge_pending(state)
+        else:
+            self._sessions._states[self._key] = state
+            self._sessions._mark_mutated(
+                self._key, login=self._kind == "login"
+            )
+            result = state
+        return result.copy()
 
     def invalidate(self, *, expires_at: object = _UNSET) -> None:
         """标记会话失效（顶号或探活失败）；``expires_at`` 可同时记录重置时间。"""
-        if self._detached:
+        if self._login_nested:
             return
         state = self._target(create=True)
         if state is None:
@@ -295,16 +318,28 @@ class SharedSessionLease:
         state.invalidated = True
         if expires_at is not _UNSET and expires_at is not None:
             state.expires_at = expires_at  # type: ignore[assignment]
+        self._sessions._mark_mutated(self._key, login=False)
 
-    def _merge_pending(self, state: SharedSessionState) -> None:
+    def _merge_pending(self, state: SharedSessionState) -> SharedSessionState:
         if not self._key.is_pending or state.viewer_id is None:
-            return
+            return state
         formal = SharedSessionKey.for_viewer(state.viewer_id, self._key.platform)
         self._sessions._redirects[self._key] = formal
         if self._sessions._states.get(self._key) is state:
             self._sessions._states.pop(self._key, None)
-        self._sessions._states[formal] = state
+        if self._sessions._newer_login_published(formal, self._start_seq):
+            # 正式键在本次临时键登录期间已经有更新的登录发布：保留正式会话，
+            # 丢弃旧的临时键登录结果，只留下指向正式键的别名。
+            effective = self._sessions._states.get(formal) or state
+        else:
+            self._sessions._states[formal] = state
+            self._sessions._mark_mutated(
+                formal, login=self._kind == "login"
+            )
+            effective = state
+        self._sessions._bump(self._key)
         self._key = formal
+        return effective
 
     def _target(self, *, create: bool) -> Optional[SharedSessionState]:
         """取得本次发布应写入的状态对象。
@@ -375,9 +410,16 @@ class SharedSessions:
         self._states: Dict[SharedSessionKey, SharedSessionState] = {}
         self._locks: Dict[SharedSessionKey, _ReentrantAsyncLock] = {}
         self._login_depth: Dict[SharedSessionKey, int] = {}
+        # 登录权按服务器串行：登录前 viewer_id 未知，临时键无法提前对应到
+        # 正式键；同服务器同一时刻只允许一个登录，避免并发登录互相覆盖。
+        self._login_gates: Dict[int, _ReentrantAsyncLock] = {}
         # 临时键合并到正式键后保留一个内部别名：已在临时键上等待的登录/请求
         # 拿到锁后能解析到正式键，不再重复登录。临时键本身不再有状态。
         self._redirects: Dict[SharedSessionKey, SharedSessionKey] = {}
+        # 全局发布序号与每个键的最近一次发布序号、最近一次登录发布序号。
+        self._sequence = 0
+        self._revisions: Dict[SharedSessionKey, int] = {}
+        self._login_seq: Dict[SharedSessionKey, int] = {}
 
     # ------------------------------------------------------------ 键与读取
 
@@ -400,6 +442,10 @@ class SharedSessions:
     ) -> bool:
         state = self.snapshot(viewer_id, platform)
         return bool(state is not None and state.is_valid(now))
+
+    def login_generation(self, key: SharedSessionKey) -> int:
+        """该键最近一次登录发布的序号；只读，用于确认期间没有新的登录。"""
+        return self._login_seq.get(self.resolve_key(key), 0)
 
     def attach(self, key: SharedSessionKey) -> SharedSessionLink:
         return SharedSessionLink(self, key)
@@ -427,7 +473,7 @@ class SharedSessions:
         try:
             if self._login_depth.get(key, 0) > 0:
                 yield SharedSessionLease(
-                    self, key, None, kind="request", detached=True
+                    self, key, None, kind="request", login_nested=True
                 )
             else:
                 yield SharedSessionLease(
@@ -442,8 +488,15 @@ class SharedSessions:
 
         进入时返回当前状态快照；是否跳过登录由调用方根据 ``lease.session``
         决定。只有调用方最后调用 ``lease.publish(...)`` 才会更新共享会话。
+        登录权按服务器串行（``key.platform``），临时键与正式键不会并发登录。
         """
         key, lock = await self._acquire(key)
+        gate = self._login_gate_for(key.platform)
+        try:
+            await gate.acquire()
+        except BaseException:
+            lock.release()
+            raise
         self._login_depth[key] = self._login_depth.get(key, 0) + 1
         try:
             yield SharedSessionLease(self, key, self._states.get(key), kind="login")
@@ -453,6 +506,7 @@ class SharedSessions:
                 self._login_depth.pop(key, None)
             else:
                 self._login_depth[key] = depth
+            gate.release()
             lock.release()
 
     # ------------------------------------------------------------ 同步登记/清理
@@ -465,22 +519,33 @@ class SharedSessions:
         viewer_id: object = _UNSET,
         expires_at: object = _UNSET,
         replace: bool = True,
-        clear_invalidated: bool = True,
+        clear_invalidated: bool = False,
+        force: bool = False,
     ) -> Optional[SharedSessionState]:
         """同步登记一次已经确认成功的会话（给同步接口如 ``remember`` 用）。
 
         正常请求/登录请走 :meth:`request` / :meth:`login` 的锁内作用域。
+        同步路径无法等锁，因此这里只做状态保护：已经有不同的 ``SID`` 时拒绝
+        用旧会话覆盖新会话（``force=True`` 才允许强制替换），并且默认保留
+        ``invalidated``——只有登录权作用域里的发布会清除失效标记。
         """
         key = self.resolve_key(key)
         state = self._states.get(key)
+        selected = (
+            _select_session_headers(headers) if headers is not None else None
+        )
+        incoming_sid = selected.get("SID") if selected else None
+        if state is not None and not force:
+            current_sid = state.headers.get("SID")
+            if incoming_sid and current_sid and incoming_sid != current_sid:
+                return state.copy()
         if state is None:
             state = SharedSessionState(
                 viewer_id=key.viewer_id,
                 platform=key.platform,
             )
             self._states[key] = state
-        if headers is not None:
-            selected = _select_session_headers(headers)
+        if selected is not None:
             if replace:
                 state.headers = selected
             else:
@@ -494,23 +559,59 @@ class SharedSessions:
         if key.is_pending and state.viewer_id is not None:
             formal = SharedSessionKey.for_viewer(state.viewer_id, key.platform)
             self._redirects[key] = formal
+            existing = self._states.get(formal)
+            if existing is not None and not force:
+                existing_sid = existing.headers.get("SID")
+                if incoming_sid and existing_sid and incoming_sid != existing_sid:
+                    self._bump(key)
+                    return existing.copy()
             self._states.pop(key, None)
             self._states[formal] = state
+            # 同步登记也视为一次会话发布：探活途中的旧结果不能覆盖它。
+            self._mark_mutated(formal, login=True)
+            self._bump(key)
+        else:
+            self._states[key] = state
+            self._mark_mutated(key, login=True)
         return state.copy()
 
     def forget(self, key: SharedSessionKey) -> None:
-        """清除一份共享会话（例如解绑账号后）。"""
-        key = self.resolve_key(key)
+        """清除指定键自己的共享会话（不解析临时键别名）。
+
+        解绑账号时调用方只应清理该账号自己的临时键，不能顺带清掉整个游戏
+        角色被其他 QQ / 插件共用的正式键共享会话。
+        """
         self._states.pop(key, None)
         self._redirects.pop(key, None)
-        for source, target in list(self._redirects.items()):
-            if target == key:
-                self._redirects.pop(source, None)
+        self._revisions.pop(key, None)
+        self._login_seq.pop(key, None)
+        if not key.is_pending:
+            for source, target in list(self._redirects.items()):
+                if target == key:
+                    self._redirects.pop(source, None)
+                    self._revisions.pop(source, None)
+        self._drop_idle_lock(key)
 
     def clear(self) -> None:
         """清空所有共享会话（``AccountService.close`` 用）。"""
         self._states.clear()
         self._redirects.clear()
+        self._revisions.clear()
+        self._login_seq.clear()
+        # 只清理空闲的锁；仍在使用的锁/登录深度留给正在退出的任务自行释放。
+        self._locks = {
+            key: lock for key, lock in self._locks.items() if lock.in_use
+        }
+        self._login_depth = {
+            key: depth
+            for key, depth in self._login_depth.items()
+            if key in self._locks
+        }
+        self._login_gates = {
+            platform: gate
+            for platform, gate in self._login_gates.items()
+            if gate.in_use
+        }
 
     # ------------------------------------------------------------ 内部
 
@@ -520,6 +621,35 @@ class SharedSessions:
             lock = _ReentrantAsyncLock()
             self._locks[key] = lock
         return lock
+
+    def _login_gate_for(self, platform: int) -> _ReentrantAsyncLock:
+        gate = self._login_gates.get(platform)
+        if gate is None:
+            gate = _ReentrantAsyncLock()
+            self._login_gates[platform] = gate
+        return gate
+
+    def _drop_idle_lock(self, key: SharedSessionKey) -> None:
+        lock = self._locks.get(key)
+        if lock is None or lock.in_use:
+            return
+        self._locks.pop(key, None)
+        self._login_depth.pop(key, None)
+
+    def _bump(self, key: SharedSessionKey) -> int:
+        self._sequence += 1
+        self._revisions[key] = self._sequence
+        return self._sequence
+
+    def _mark_mutated(self, key: SharedSessionKey, *, login: bool) -> None:
+        seq = self._bump(key)
+        if login:
+            self._login_seq[key] = seq
+
+    def _newer_login_published(
+        self, key: SharedSessionKey, start_seq: int
+    ) -> bool:
+        return self._login_seq.get(key, 0) > start_seq
 
     async def _acquire(
         self, key: SharedSessionKey

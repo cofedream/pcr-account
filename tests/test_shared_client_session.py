@@ -13,7 +13,9 @@ from pcr_account import (
     Account,
     AccountService,
     AccountSettings,
+    ClientSession,
     SessionTakenOverError,
+    SharedSessions,
 )
 from pcr_account import service as service_module
 from pcr_account import session as session_module
@@ -272,6 +274,149 @@ class SharedClientSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cached.headers["REQUEST-ID"], "new-req")
         self.assertTrue(self.session.shared_session(self.account).is_valid())
 
+    async def test_remember_does_not_overwrite_newer_shared_session(self):
+        await self.publish("new-sid")
+        old_client = FakeClient(headers=session_headers("old-sid"))
+
+        self.session.remember(
+            self.account, old_client, make_index(111, future())
+        )
+
+        snapshot = self.session.shared_session(self.account)
+        self.assertEqual(snapshot.headers["SID"], "new-sid")
+
+    async def test_remember_does_not_clear_invalidated(self):
+        await self.publish("sid", invalidated=True)
+        client = FakeClient(headers=session_headers("sid"))
+
+        self.session.remember(self.account, client, make_index(111, future()))
+
+        self.assertTrue(self.session.shared_session(self.account).invalidated)
+
+    async def test_forget_keeps_shared_session_for_other_bindings(self):
+        await self.publish("sid")
+        other_account = make_account(user_id=200)
+        self.session.remember(
+            self.account,
+            FakeClient(headers=session_headers("sid")),
+            make_index(111, future()),
+        )
+
+        self.session.forget(self.account)
+
+        snapshot = self.session.shared_session(other_account)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot.headers["SID"], "sid")
+        self.assertTrue(snapshot.is_valid())
+
+        # 另一个 QQ 仍能直接采用共享会话，不重新登录。
+        client = FakeClient()
+        with (
+            patch.object(session_module, "pcrclient", return_value=client) as factory,
+            patch.object(session_module, "check_client", AsyncMock()) as check,
+        ):
+            result = await self.session.query(other_account)
+        self.assertIs(result, client)
+        factory.assert_called_once_with("uid", "old-key", 0)
+        check.assert_not_awaited()
+        self.assertEqual(client.login_calls, 0)
+        self.assertEqual(client.headers["SID"], "sid")
+
+    async def test_probe_success_does_not_overwrite_newer_shared_expiry(self):
+        self.session = session_module.ClientSession(FakeStore(), verify_ttl=0)
+        cached = FakeClient(headers=session_headers("old-sid"))
+        reset_at = future()
+        self.session.remember(self.account, cached, make_index(111, reset_at))
+        probe_started = asyncio.Event()
+        release_probe = asyncio.Event()
+
+        async def slow_probe(client, attempts=1):
+            probe_started.set()
+            await release_probe.wait()
+            return make_index(111, reset_at + 100), None
+
+        with patch.object(session_module, "probe_client", slow_probe):
+            task = asyncio.create_task(self.session.query(self.account))
+            await probe_started.wait()
+            # 探活期间另一个客户端发布了更新的会话。
+            async with self.session.shared_sessions.login(self.key) as lease:
+                lease.publish(
+                    session_headers("new-sid"),
+                    replace=True,
+                    expires_at=reset_at + 500,
+                )
+            release_probe.set()
+            result = await asyncio.wait_for(task, timeout=1)
+
+        self.assertIs(result, cached)
+        snapshot = self.session.shared_sessions.snapshot(111, 0)
+        self.assertEqual(snapshot.headers["SID"], "new-sid")
+        self.assertEqual(snapshot.expires_at, reset_at + 500)
+
+    async def test_query_existing_adopts_valid_shared_session_without_login(self):
+        await self.publish("sid")
+        client = FakeClient()
+        with (
+            patch.object(session_module, "pcrclient", return_value=client) as factory,
+            patch.object(session_module, "check_client", AsyncMock()) as check,
+        ):
+            result = await self.session.query_existing(self.account)
+
+        self.assertIs(result, client)
+        factory.assert_called_once_with("uid", "old-key", 0)
+        check.assert_not_awaited()
+        self.assertEqual(client.login_calls, 0)
+        self.assertEqual(client.headers["SID"], "sid")
+        self.assertEqual(client.viewer_id, 111)
+        self.assertTrue(self.session.shared_session(self.account).is_valid())
+
+    async def test_query_existing_returns_none_without_valid_shared_session(self):
+        # 没有共享会话
+        with patch.object(session_module, "pcrclient") as factory:
+            self.assertIsNone(await self.session.query_existing(self.account))
+        factory.assert_not_called()
+
+        # 被顶号失效
+        await self.publish("sid", invalidated=True)
+        with patch.object(session_module, "pcrclient") as factory:
+            self.assertIsNone(await self.session.query_existing(self.account))
+        factory.assert_not_called()
+
+        # 已过每日重置（等价于检查后恰好跨过重置）
+        await self.publish("sid2", expires_at=past())
+        with patch.object(session_module, "pcrclient") as factory:
+            self.assertIsNone(await self.session.query_existing(self.account))
+        factory.assert_not_called()
+
+    async def test_query_existing_does_not_fall_back_to_local_cache_only(self):
+        cached = FakeClient(headers=session_headers("sid"))
+        self.session.remember(self.account, cached, make_index(111, future()))
+        # 模拟共享会话不存在：B服/渠道服没有可复用共享会话时应跳过，而不是用旧缓存。
+        self.session.shared_sessions.clear()
+        with patch.object(session_module, "pcrclient") as factory:
+            self.assertIsNone(await self.session.query_existing(self.account))
+        factory.assert_not_called()
+        self.assertEqual(cached.login_calls, 0)
+
+    async def test_query_existing_for_tw_uses_live_cache_only(self):
+        session = session_module.ClientSession(FakeStore(), verify_ttl=0)
+        account = make_account(platform=Platform.tw_id.value)
+        cached = FakeClient()
+        session.remember(account, cached, make_index(111, future()))
+        with (
+            patch.object(session_module, "tw_pcrclient") as factory,
+            patch.object(session_module, "probe_client", AsyncMock()) as probe,
+        ):
+            result = await session.query_existing(account)
+        self.assertIs(result, cached)
+        factory.assert_not_called()
+        probe.assert_not_awaited()
+
+        session.cache[(111, Platform.tw_id.value)].expires_at = past()
+        with patch.object(session_module, "tw_pcrclient") as factory:
+            self.assertIsNone(await session.query_existing(account))
+        factory.assert_not_called()
+
     async def test_query_logs_in_and_publishes_new_session(self):
         reset_at = future()
         client = FakeClient(
@@ -492,6 +637,55 @@ class SharedClientSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(factory.call_count, 1)
         self.assertEqual(other.login_calls, 0)
 
+    async def test_new_binding_and_existing_binding_of_same_role_login_once(self):
+        """临时键（新绑定）与正式键（已绑定 QQ）并发时也只登录一次。"""
+        pending_account = make_account(user_id=100, viewer_id=None)
+        formal_account = make_account(user_id=200, viewer_id=111)
+        started = asyncio.Event()
+        gate = asyncio.Event()
+        pending_client = FakeClient(login_headers=session_headers("sid-from-new"))
+        pending_client.login_started = started
+        pending_client.login_gate = gate
+        formal_client = FakeClient()
+        reset_at = future()
+        with (
+            patch.object(
+                session_module,
+                "pcrclient",
+                side_effect=[pending_client, formal_client],
+            ) as factory,
+            patch.object(
+                session_module,
+                "check_client",
+                AsyncMock(return_value=make_index(111, reset_at)),
+            ) as check,
+        ):
+            first_task = asyncio.create_task(
+                self.session.query(pending_account, True)
+            )
+            await started.wait()
+            second_task = asyncio.create_task(
+                self.session.query(formal_account)
+            )
+            await asyncio.sleep(0.02)
+            # 正式键登录在等临时键登录的登录权，没有并发创建第二个登录客户端。
+            self.assertEqual(factory.call_count, 1)
+            self.assertFalse(second_task.done())
+            gate.set()
+            first, second = await asyncio.wait_for(
+                asyncio.gather(first_task, second_task), timeout=2
+            )
+
+        self.assertIs(first, pending_client)
+        self.assertIs(second, formal_client)
+        self.assertEqual(pending_client.login_calls, 1)
+        self.assertEqual(formal_client.login_calls, 0)
+        self.assertEqual(factory.call_count, 2)
+        check.assert_awaited_once()
+        snapshot = self.session.shared_sessions.snapshot(111, 0)
+        self.assertEqual(snapshot.headers["SID"], "sid-from-new")
+        self.assertTrue(snapshot.is_valid())
+
     async def test_tw_client_does_not_use_shared_session(self):
         account = make_account(platform=Platform.tw_id.value)
         tw = FakeClient(viewer_id=111)
@@ -583,6 +777,43 @@ class AccountServiceSharedSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.viewer_id, 111)
         self.assertEqual(snapshot.expires_at, reset_at)
         self.assertFalse(snapshot.invalidated)
+
+    async def test_service_owns_and_injects_shared_sessions(self):
+        from pathlib import Path
+
+        session = ClientSession(FakeStore(), shared_sessions=SharedSessions())
+        previous = session.shared_sessions
+        service = AccountService(
+            AccountSettings(Path(self._tmp.name) / "owned"), session=session
+        )
+        self.addAsyncCleanup(service.close)
+
+        self.assertIs(service.session, session)
+        self.assertIs(session.shared_sessions, service.shared_sessions)
+        # AccountService 自己持有并注入，而不是沿用 session 自带的那一份。
+        self.assertIsNot(service.shared_sessions, previous)
+
+    async def test_query_existing_delegates_without_login(self):
+        service = self.make_service()
+        account = make_account()
+        shared = service.shared_sessions
+        async with shared.login(shared.key(111, 0)) as lease:
+            lease.publish(
+                session_headers("sid"), viewer_id=111, expires_at=future()
+            )
+
+        client = FakeClient()
+        with (
+            patch.object(session_module, "pcrclient", return_value=client) as factory,
+            patch.object(session_module, "check_client", AsyncMock()) as check,
+        ):
+            result = await service.query_existing(account)
+
+        self.assertIs(result, client)
+        factory.assert_called_once_with("uid", "old-key", 0)
+        check.assert_not_awaited()
+        self.assertEqual(client.login_calls, 0)
+        self.assertEqual(client.headers["SID"], "sid")
 
 
 if __name__ == "__main__":

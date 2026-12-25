@@ -199,10 +199,10 @@ account, error = await service.select_account(qq, "2")
 #### 登录缓存与「顶号」保护
 
 - 登录成功后客户端按 `(游戏ID, 服务器)` 缓存在进程内，`verify_ttl`（默认 300 秒）内直接复用，**不再请求游戏服**。以前每条指令都会拉一次完整的 `load_index`，现在最多每 5 分钟一次。
-- 超过 TTL 才做一次探活；探活遇到网络错误时保留缓存、不重登，把客户端直接交给调用方。
-- 玩家自己登录游戏会让机器人的会话失效（服务端返回 201 / 4 / 6002，或消息里带「回到标题界面」）。这时 `query()` **不会自动重登**，而是抛 `SessionTakenOverError`——自动登录会把正在游戏的玩家踢下线。
-- 每天 5:00 的每日重置也会让旧会话失效，但那是游戏本身的重置：登录时记下 `load_index` 的 `daily_reset_time`，到点后自动重登，不会顶掉玩家。
-- 明确要顶号重登的调用方传 `is_force=True`（绑定、用户主动发起的监控启动等）；进程重启后内存缓存丢失，第一次查询会按正常流程登录。
+- 超过 TTL 才做一次探活；探活遇到网络错误时保留缓存、不登录，把客户端直接交给调用方。
+- 玩家自己登录游戏会让机器人的会话失效（服务端返回 201 / 4 / 6002，或消息里带「回到标题界面」）。这时 `query()` **不会自动登录**，而是抛 `SessionTakenOverError`——自动登录会把正在游戏的玩家踢下线。
+- 每天 5:00 的每日重置也会让旧会话失效，但那是游戏本身的重置：登录时记下 `load_index` 的 `daily_reset_time`，到点后按原流程登录，不会顶掉玩家。
+- 明确要**强制重登**（可能把玩家顶号）的调用方传 `is_force=True`（绑定、用户主动发起的监控启动等）；进程重启后内存缓存丢失，第一次查询会按正常流程登录。
 - B服 / 渠道服的登录会话同时登记在**共享登录会话**里（见下节）。共享会话有效时，`query()` 直接创建或复用 `BCRClient` 并采用共享会话，不执行 B 站登录或完整游戏登录；登录成功后发布会话头、`viewer_id`、`expires_at` 并清除 `invalidated`。顶号时共享会话也会被标记 `invalidated`。
 - 自定义 TTL 可以注入会话对象：
 
@@ -223,14 +223,15 @@ service = AccountService(settings, store=store, session=session)
 
 #### 共享登录会话（B服 / 渠道服）
 
-同一进程内的多个插件（kanna 的监控、autopcr 的定时任务等）对同一个**游戏角色**共用一份**共享登录会话**。它由 `AccountService` 实例持有：通过 `get_ready_service()` 取进程级单例的插件看到同一份；独立创建的 `AccountService` 互相隔离。台服 `TWClient`、独立使用的 `pcr_client` 不参与。
+同一进程内的多个插件（kanna 的监控、autopcr 的定时任务等）对同一个**游戏角色**共用一份**共享登录会话**。它由 `AccountService` 实例创建并注入其 `ClientSession`：通过 `get_ready_service()` 取进程级单例的插件看到同一份；独立创建的 `AccountService` 互相隔离。台服 `TWClient`、独立使用的 `pcr_client` 不参与。
 
 - 键是 `(viewer_id, platform)`；登录前 `viewer_id` 尚不可知时用临时键串行，拿到 `viewer_id` 后合并到正式键。已在临时键上等待的请求/登录拿到锁后会解析到正式键，不会重复登录。
 - 保存的会话状态：`SID`（已 MD5 的请求头值）、`REQUEST-ID`、`DEVICE-ID`、`APP-VER`、`MANIFEST-VER`、`RES-KEY`，以及 `viewer_id`、`expires_at`、`invalidated`。
 - 每份共享会话有一把可重入的异步锁：请求在锁内「**采用** → 发送 → **发布**」，登录在锁内「检查 → 登录 → 发布」。登录任务里的嵌套请求可以重入锁，不会自锁；登录进行中的嵌套请求不采用/发布中间状态，所以登录失败不会把共享会话误标为有效。
-- 共享会话有效时，`query()` 不完整登录；有响应后由绑定的 `BCRClient` 自动采用/回写。没有共享会话、或每日重置后 `expires_at` 已过时，按原流程在登录锁内登录并发布新会话（即使之前带 `invalidated`，每日重置后的重登也会清除它）。
-- **顶号**（201 / 4 / 6002、「回到标题界面」、探活失败且未到每日重置）会把共享会话标记 `invalidated`。默认 `query()` 抛 `SessionTakenOverError` 且不自动重登；`is_force=True` 允许**强制重登**并发布新会话。网络错误保留共享会话、不标记失效、不重登。
-- 解绑账号（`forget`）会清掉该角色的共享会话；`AccountService.close()` 清空全部共享会话。共享会话只在进程内，不落盘、不跨进程。
+- 登录权还在服务器范围内串行（同一服务器同一时刻只有一次登录）。登录前 `viewer_id` 未知，临时键无法提前对应到正式键；按服务器排队后，临时键登录与正式键登录不会并发，后取得登录权的一方会重新检查是否已有有效会话，不会做第二次登录。
+- 共享会话有效时，`query()` 不完整登录；有响应后由绑定的 `BCRClient` 自动采用/回写。没有共享会话、或每日重置后 `expires_at` 已过时，按原流程在登录锁内登录并发布新会话（即使之前带 `invalidated`，每日重置后的登录也会清除它）。
+- **顶号**（201 / 4 / 6002、「回到标题界面」、探活失败且未到每日重置）会把共享会话标记 `invalidated`。默认 `query()` 抛 `SessionTakenOverError` 且不自动登录（不**强制重登**）；`is_force=True` 允许**强制重登**并发布新会话。网络错误保留共享会话、不标记失效、不登录。
+- 解绑账号（`forget`）只清该账号自己的本地缓存与临时键别名，**不会**清掉整个游戏角色的共享会话（同一角色可能还被其他 QQ / 插件共用）；`AccountService.close()` 清空全部共享会话。共享会话只在进程内，不落盘、不跨进程。
 
 只读判断（例如 support_query 的后台刷新、kanna 的 `live_session`）不触发登录：
 
@@ -240,10 +241,12 @@ if snapshot is not None and snapshot.is_valid():
     # 会话有效：可以读取/采用
     ...
 elif snapshot is not None and snapshot.invalidated and not snapshot.is_expired():
-    # 被顶号：非显式自动任务应快速失败，不要自动重登
+    # 被顶号：非显式自动任务应快速失败，不要自动登录
     ...
 # 没有会话、已过期：后台任务跳过；前台查询/显式动作再走 service.query(account)
 ```
+
+后台任务要真正“不触发登录”时，用只读查询 `await service.query_existing(account)`（或 `ClientSession.query_existing`）：共享会话有效时返回采用它的客户端，没有有效会话时返回 `None`，绝不登录、也不发探活请求。`support_query` 的定时 BOX 刷新就用它，因此不会在“检查有效”之后、取客户端之前跨过每日重置而意外登录。
 
 `SharedSessionState`（快照）字段：`viewer_id`、`platform`、`headers`、`expires_at`、`invalidated`，方法 `is_valid(now=None)`、`is_expired(now=None)`。快照是副本，修改它不会影响共享会话。
 
@@ -308,7 +311,7 @@ async with shared.login(key) as lease:
 | `request(key)` | 请求作用域的异步上下文管理器，得到租约：`adopt()` / `publish()` / `invalidate()` / `viewer_id` / `headers` / `invalidated` |
 | `login(key)` | 登录权作用域的异步上下文管理器，得到租约：`session`（检查）、`publish(...)`、`key` |
 | `attach(key)` | 生成给 `BCRClient.bind_shared_session(...)` 使用的请求钩子；`BCRClient` 每次 `callapi` 自动采用/回写 |
-| `record(key, headers, viewer_id=..., expires_at=...)` | 同步登记已确认成功的会话（`remember` 这类同步入口用）；正常流程优先用 `request`/`login` |
+| `record(key, headers, viewer_id=..., expires_at=...)` | 同步登记已确认成功的会话（`remember` 这类同步入口用）；不会用不同的旧 `SID` 覆盖更新会话，默认不清 `invalidated`；正常流程优先用 `request`/`login` |
 
 自己持有 `BCRClient` 时，也可以只绑定请求钩子，让每个请求自动采用/回写：
 
@@ -317,7 +320,7 @@ client = BCRClient(uid, access_key, platform)
 client.bind_shared_session(shared.attach(shared.key(viewer_id, platform)))
 ```
 
-登录成功后如果键从临时键变成正式键，记得重新 `bind`（或直接用 `shared.attach(lease.key)`）。`lease.publish()` 的 `viewer_id` 用于临时键合并；`replace=True` 用传入的会话头替换旧会话头，`replace=False` 只更新给出的键。`publish(headers=None, ...)` 可以只更新 `expires_at` 等元数据。默认登录发布清除 `invalidated`，请求发布保留它；可用 `clear_invalidated=` 显式覆盖。
+登录成功后如果键从临时键变成正式键，记得重新 `bind`（或直接用 `shared.attach(lease.key)`）。`lease.publish()` 的 `viewer_id` 用于临时键合并；`replace=True` 用传入的会话头替换旧会话头，`replace=False` 只更新给出的键。`publish(headers=None, ...)` 可以只更新 `expires_at` 等元数据。默认登录发布清除 `invalidated`，请求发布保留它；可用 `clear_invalidated=` 显式覆盖。`record()` 是同步入口，无法等锁，所以只做状态保护：已有不同 `SID` 时拒绝旧会话覆盖（`force=True` 才允许强制替换），默认也不清 `invalidated`。
 
 #### 多插件共享登录（进程级单例）
 
@@ -390,8 +393,8 @@ finally:
 - **独立数据库**：pcr-account 用 `pcr_account.db`，kanna / autopcr 各自保留业务库，避免多个插件对同一个 SQLite 文件抢写锁。
 - **进程级单例**：`pcr_account.runtime` 让多个插件共享同一个 `AccountService`（账号库、登录缓存、共享登录会话、过码通知）。直接 `AccountService(...)` 仍是独立实例，适合脚本和测试；独立实例的共享登录会话也互相隔离。
 - **共享登录会话**：同一**游戏角色**的会话状态由 `AccountService` 实例内的 `SharedSessions` 持有，按 `(viewer_id, platform)` 共享，见 ADR 0001 / 0003。各插件仍保留自己的客户端与登录实现；只共享会话头、`viewer_id`、`expires_at`、`invalidated` 与串行锁。共享会话只在进程内，不落盘、不跨进程（见 ADR 0003）。
-- **会话失效不自动重登**：玩家自己登录游戏会顶掉机器人的会话。`query()` 只做缓存/共享会话复用和 TTL 探活，检测到会话失效就抛 `SessionTakenOverError`；只有显式 `is_force=True` 才会重新登录，避免把玩家踢下线。每日 5:00 的重置是例外，到 `daily_reset_time` 会自动重登；每日重置后的过期会话即使带 `invalidated` 也允许安全重登并清除失效标记（见 ADR 0004）。顶号后的重登策略（显式动作、到点定时任务、非定时自动重试）由调用方按 ADR 0004 决定。
-- **凭据续期与会话重登是两回事**：`access_key` 过期由保存的 B 站账密自动续期并写回数据库；会话失效则交给调用方决定要不要顶号。
+- **会话失效不自动登录**：玩家自己登录游戏会顶掉机器人的会话。`query()` 只做缓存/共享会话复用和 TTL 探活，检测到会话失效就抛 `SessionTakenOverError`；只有显式 `is_force=True` 才会**强制重登**，避免把玩家踢下线。每日 5:00 的重置是例外，到 `daily_reset_time` 会按原流程登录；每日重置后的过期会话即使带 `invalidated` 也允许安全登录并清除失效标记（见 ADR 0004）。顶号后的重登策略（显式动作、到点定时任务、非定时自动重试）由调用方按 ADR 0004 决定。
+- **凭据续期与会话登录是两回事**：`access_key` 过期由保存的 B 站账密自动续期并写回数据库；会话失效则交给调用方决定要不要**强制重登**（顶号）。
 - **per-QQ 账号 vs 单账号配置**：pcr-query / pcrjjc2 是单账号 `config.json`，只需要 `pcr_client`；`pcr_account` 的 per-QQ 模型是给 bot 用的。
 - **过码通知注入**：库不直接发 QQ 消息；插件把 `private_send` 作为 `notifier` 注入。共享单例时只需要 pcr-account 插件壳注入一次。
 

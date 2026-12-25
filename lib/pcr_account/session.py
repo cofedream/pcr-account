@@ -10,15 +10,15 @@
 - 超过 TTL 才拉一次 ``load_index`` 探活；
 - B服/渠道服的会话状态同时登记到 :class:`~pcr_account.SharedSessions`：
   共享会话有效时，即使本地没有缓存客户端，也直接创建或复用 ``BCRClient``
-  并**采用**共享会话，不重新登录；请求响应会继续回写共享会话；登录在共享
+  并**采用**共享会话，不登录；请求响应会继续回写共享会话；登录在共享
   登录锁内「检查 → 登录 → 发布」；
 - 玩家自己登录游戏会让机器人的会话失效（服务端返回 201 / 4 / 6002 或
-  「回到标题界面」）。这时**不自动重登**：自动登录会把正在游戏的玩家踢下线。
+  「回到标题界面」）。这时**不自动登录**：自动登录会把正在游戏的玩家踢下线。
   默认抛 :class:`~pcr_account.errors.SessionTakenOverError`，只有调用方显式传
-  ``is_force=True``（绑定、明确要顶号的监控）才重新登录；
+  ``is_force=True``（绑定、明确要顶号的监控）才**强制重登**；
 - 游戏每天 5:00 的每日重置也会让旧会话失效，但这是游戏本身的行为。记下
-  ``load_index`` 里的 ``daily_reset_time`` 后，到点自动重登，不会把玩家踢下线；
-- 探活遇到网络错误时不丢缓存、不重登、不标记会话失效，把客户端直接交给调用方；
+  ``load_index`` 里的 ``daily_reset_time`` 后，到点按原流程登录，不会把玩家踢下线；
+- 探活遇到网络错误时不丢缓存、不登录、不标记会话失效，把客户端直接交给调用方；
 - 台服（``TWClient``）不参与共享登录会话，行为与以前一致。
 """
 
@@ -82,8 +82,8 @@ def _session_expires_at(index: object) -> Optional[int]:
     """从 ``load_index`` 的 ``daily_reset_time`` 取本次会话的过期时间。
 
     游戏会话每天 5:00（服务器时间）重置一次，重置后旧会话必然失效。这不是
-    「被顶号」，重登是游戏客户端本身的行为，不会把玩家踢下线。已经过去的
-    时间视为无效，避免登录后立刻又触发过期重登。
+    「被顶号」，按原流程登录是游戏客户端本身的行为，不会把玩家踢下线。已经
+    过去的时间视为无效，避免登录后立刻又触发过期登录。
     """
     return expires_at_from_daily_reset(getattr(index, "daily_reset_time", None))
 
@@ -129,14 +129,19 @@ class ClientSession:
 
     # ------------------------------------------------------------ 共享会话读取
 
+    def _pending_identifier(self, account: Account) -> str:
+        identifier = account.account
+        if not identifier:
+            identifier = f"user:{account.user_id}:{getattr(account, 'id', None)}"
+        return str(identifier)
+
     def shared_key(self, account: Account) -> SharedSessionKey:
         """账号对应的共享会话键；登录前不知道 viewer_id 时用临时键。"""
         if account.viewer_id is not None:
             return self.shared_sessions.key(account.viewer_id, account.platform)
-        identifier = account.account
-        if not identifier:
-            identifier = f"user:{account.user_id}:{getattr(account, 'id', None)}"
-        return self.shared_sessions.pending_key(account.platform, identifier)
+        return self.shared_sessions.pending_key(
+            account.platform, self._pending_identifier(account)
+        )
 
     def shared_session(self, account: Account) -> Optional[SharedSessionState]:
         """只读读取账号的共享登录会话快照；台服和没有会话时返回 ``None``。
@@ -154,12 +159,55 @@ class ClientSession:
     async def query(self, account: Account, is_force: bool = False) -> BaseClient:
         """返回已登录的客户端。
 
-        ``is_force=True`` 是「显式顶号」：忽略缓存和共享会话重新登录。默认路径
-        不会在会话被顶号后自动重登，见模块文档。
+        ``is_force=True`` 是「显式顶号」：忽略缓存和共享会话**强制重登**。默认
+        路径不会在会话被顶号后自动登录，见模块文档。
         """
         if account.platform == Platform.tw_id.value:
             return await self._query_tw(account, is_force)
         return await self._query_shared(account, is_force)
+
+    async def query_existing(self, account: Account) -> Optional[BaseClient]:
+        """只采用当前已经存在的登录会话，绝不登录、也不发探活请求。
+
+        后台只读任务（例如 kanna 的 support_query 定时刷新）用它拿客户端：
+        共享会话有效时创建/复用客户端并采用会话；没有有效会话时返回
+        ``None``。台服不参与共享会话，只复用本地缓存里仍有效的客户端。
+        到达每日重置边界时这里返回 ``None`` 而不是触发登录，调用方跳过即可。
+        """
+        if account.platform == Platform.tw_id.value:
+            player = (account.viewer_id, account.platform)
+            cached = self.cache.get(player)
+            if cached is None or cached.invalidated:
+                return None
+            client = cached.client
+            if getattr(client, "session_invalid", False) or self._expired(cached):
+                return None
+            return client
+
+        key = self.shared_sessions.resolve_key(self.shared_key(account))
+        async with self.shared_sessions.request(key) as lease:
+            state = lease.session
+            if state is None or not state.is_valid():
+                return None
+            viewer_id = (
+                state.viewer_id
+                if account.viewer_id is None
+                else account.viewer_id
+            )
+            player = (viewer_id, account.platform)
+            cached = self.cache.get(player)
+            client = (
+                cached.client if cached is not None else self._new_client(account)
+            )
+            self._apply_shared(client, state)
+            self._attach_shared(client, key)
+            self.cache[player] = CachedSession(
+                client,
+                monotonic(),
+                expires_at=state.expires_at,
+                invalidated=False,
+            )
+            return client
 
     async def _query_tw(self, account: Account, is_force: bool) -> BaseClient:
         """台服不参与共享登录会话，保持原有的按实例缓存行为。"""
@@ -184,7 +232,7 @@ class ClientSession:
             state = self.shared_sessions.snapshot_key(key)
             if state is not None:
                 if state.is_expired():
-                    # 每日重置：旧会话过期，重新登录是安全的，并清除失效标记。
+                    # 每日重置：旧会话过期，按原流程登录是安全的，并清除失效标记。
                     self.cache.pop(player, None)
                     return await self._login_shared(account, key, player, force=False)
                 if state.invalidated:
@@ -227,7 +275,7 @@ class ClientSession:
                     state = lease.session
                     if state is not None:
                         if state.is_expired():
-                            pass  # 每日重置：可以安全重登
+                            pass  # 每日重置：可以安全登录
                         elif state.invalidated:
                             raise SessionTakenOverError()
                         elif state.is_valid():
@@ -245,10 +293,15 @@ class ClientSession:
                     }
                     if viewer_id is not None:
                         publish_kwargs["viewer_id"] = viewer_id
-                    lease.publish(
+                    published = lease.publish(
                         headers if isinstance(headers, dict) else None,
                         **publish_kwargs,
                     )
+                    if published is not None:
+                        # 如果正式键在本次登录期间已被更新的登录发布，发布会
+                        # 返回正式键的现有会话；让客户端采用它，避免拿着旧
+                        # 会话头继续请求。
+                        self._apply_shared(client, published)
                     # 临时键发布 viewer_id 后会合并到正式键，钩子要跟着切过去。
                     self._attach_shared(client, lease.key)
                     if account.viewer_id is not None:
@@ -269,7 +322,7 @@ class ClientSession:
             client = await self._use_shared(account, key, player, current)
             if client is not None:
                 return client
-            # 采用过程中刚好过了每日重置，回到循环里安全重登。
+            # 采用过程中刚好过了每日重置，回到循环里按原流程登录。
 
     def _attach_shared(self, client: BaseClient, key: SharedSessionKey) -> None:
         """把共享会话请求钩子绑到支持它的客户端（``BCRClient``）。"""
@@ -302,7 +355,7 @@ class ClientSession:
     ) -> Optional[BaseClient]:
         """有效共享会话：创建/复用客户端并采用会话，不执行完整登录。
 
-        返回 ``None`` 表示探活期间刚好过了每日重置，调用方应安全重登。
+        返回 ``None`` 表示探活期间刚好过了每日重置，调用方应按原流程登录。
         """
         cached = self.cache.get(player)
         if cached is None:
@@ -318,6 +371,7 @@ class ClientSession:
             return client
 
         client = cached.client
+        login_seq = self.shared_sessions.login_generation(key)
         self._apply_shared(client, state)
         cached.invalidated = False
         cached.expires_at = state.expires_at
@@ -328,18 +382,26 @@ class ClientSession:
         if index is not None:
             cached.verified_at = monotonic()
             cached.expires_at = _session_expires_at(index)
-            await self._update_shared(key, expires_at=cached.expires_at)
+            await self._update_shared(
+                key,
+                expires_at=cached.expires_at,
+                expected=state,
+                login_seq=login_seq,
+            )
             return client
         if client.session_invalid or isinstance(
             error, (NeedReLoginError, SessionExpiredError)
         ):
             if self._expired(cached):
-                # 探活期间正好过了每日重置，重登是游戏本身的行为
+                # 探活期间正好过了每日重置，按原流程登录是游戏本身的行为
                 self.cache.pop(player, None)
                 return None
             self._mark_invalid(account, cached)
             await self._mark_shared_invalidated(
-                key, expires_at=cached.expires_at, expected=state
+                key,
+                expires_at=cached.expires_at,
+                expected=state,
+                login_seq=login_seq,
             )
             raise SessionTakenOverError()
 
@@ -349,11 +411,26 @@ class ClientSession:
         return client
 
     async def _update_shared(
-        self, key: SharedSessionKey, *, expires_at: Optional[int]
+        self,
+        key: SharedSessionKey,
+        *,
+        expires_at: Optional[int],
+        expected: Optional[SharedSessionState] = None,
+        login_seq: Optional[int] = None,
     ) -> None:
-        """只更新共享会话的每日重置时间（探活成功后）。"""
+        """只更新共享会话的每日重置时间（探活成功后）。
+
+        探活期间如果另一个客户端发布了新的登录，共享会话已经不是同一份，
+        不能用这次旧探活结果改写新会话的 ``expires_at``。
+        """
+        if expected is None:
+            return
         async with self.shared_sessions.request(key) as lease:
             if lease.session is None:
+                return
+            if login_seq is not None and (
+                self.shared_sessions.login_generation(key) != login_seq
+            ):
                 return
             lease.publish(None, expires_at=expires_at)
 
@@ -363,6 +440,7 @@ class ClientSession:
         *,
         expires_at: Optional[int],
         expected: Optional[SharedSessionState] = None,
+        login_seq: Optional[int] = None,
     ) -> None:
         async with self.shared_sessions.request(key) as lease:
             current = lease.session
@@ -371,22 +449,17 @@ class ClientSession:
                 # 发布了新会话，不能把新会话误标成顶号失效。
                 if current is not None:
                     return
-            elif current is None or not self._same_session_content(current, expected):
+            elif current is None:
+                return
+            if login_seq is not None and (
+                self.shared_sessions.login_generation(key) != login_seq
+            ):
+                # 探活期间已经发布了更新的登录会话，不能把它标成顶号失效。
                 return
             if expires_at is not None:
                 lease.invalidate(expires_at=expires_at)
             else:
                 lease.invalidate()
-
-    @staticmethod
-    def _same_session_content(
-        left: SharedSessionState, right: SharedSessionState
-    ) -> bool:
-        return (
-            left.viewer_id == right.viewer_id
-            and left.headers == right.headers
-            and left.expires_at == right.expires_at
-        )
 
     def _new_client(self, account: Account):
         if account.platform != Platform.tw_id.value:
@@ -418,9 +491,9 @@ class ClientSession:
         *,
         key: Optional[SharedSessionKey] = None,
     ) -> Optional[BaseClient]:
-        """复用缓存客户端；必要时探活，但绝不因「被顶号」而自动重登。
+        """复用缓存客户端；必要时探活，但绝不因「被顶号」而自动登录。
 
-        返回 ``None`` 表示会话到了每日重置时间、可以安全重登；调用方会走
+        返回 ``None`` 表示会话到了每日重置时间、可以安全登录；调用方会走
         正常登录流程。``key`` 用于同步共享登录会话的失效/过期状态；台服
         传 ``None``。
         """
@@ -428,9 +501,14 @@ class ClientSession:
         shared_state = (
             self.shared_sessions.snapshot_key(key) if key is not None else None
         )
+        login_seq = (
+            self.shared_sessions.login_generation(key)
+            if key is not None
+            else None
+        )
         if self._expired(cached):
             logger.info(
-                f"pcr账号：{account.viewer_id} 的会话已过每日重置时间，重新登录"
+                f"pcr账号：{account.viewer_id} 的会话已过每日重置时间，按原流程登录"
             )
             self.cache.pop(player, None)
             return None
@@ -438,7 +516,10 @@ class ClientSession:
             self._mark_invalid(account, cached)
             if key is not None:
                 await self._mark_shared_invalidated(
-                    key, expires_at=cached.expires_at, expected=shared_state
+                    key,
+                    expires_at=cached.expires_at,
+                    expected=shared_state,
+                    login_seq=login_seq,
                 )
             raise SessionTakenOverError()
 
@@ -450,24 +531,32 @@ class ClientSession:
             cached.verified_at = monotonic()
             cached.expires_at = _session_expires_at(index)
             if key is not None:
-                await self._update_shared(key, expires_at=cached.expires_at)
+                await self._update_shared(
+                    key,
+                    expires_at=cached.expires_at,
+                    expected=shared_state,
+                    login_seq=login_seq,
+                )
             return client
         if client.session_invalid or isinstance(
             error, (NeedReLoginError, SessionExpiredError)
         ):
             if self._expired(cached):
-                # 探活期间正好过了每日重置，重登是游戏本身的行为
+                # 探活期间正好过了每日重置，按原流程登录是游戏本身的行为
                 self.cache.pop(player, None)
                 return None
             self._mark_invalid(account, cached)
             if key is not None:
                 await self._mark_shared_invalidated(
-                    key, expires_at=cached.expires_at, expected=shared_state
+                    key,
+                    expires_at=cached.expires_at,
+                    expected=shared_state,
+                    login_seq=login_seq,
                 )
             raise SessionTakenOverError()
 
-        # 网络/服务端临时错误：保留缓存与会话，不重登。调用方紧接着的真实
-        # 请求会给出最终结果，网络恢复后也不用重新登录。
+        # 网络/服务端临时错误：保留缓存与会话，不登录。调用方紧接着的真实
+        # 请求会给出最终结果，网络恢复后也不用再次登录。
         logger.warning(
             f"pcr账号：{account.viewer_id} 会话探活失败，继续使用缓存：{error!r}"
         )
@@ -483,7 +572,7 @@ class ClientSession:
             cached.invalidated = True
             logger.warning(
                 f"pcr账号：{account.viewer_id} 的游戏会话已失效（可能被用户自己登录顶掉），"
-                "按顶号处理，不自动重登"
+                "按顶号处理，不自动登录"
             )
 
     def _remember(
@@ -519,18 +608,29 @@ class ClientSession:
         return pcrclient(account.account, account.password, account.platform)
 
     def forget(self, account: Account) -> None:
-        """解绑后清掉登录缓存，避免后续指令继续复用旧凭据。"""
-        self.cache.pop((account.viewer_id, account.platform), None)
+        """解绑后清掉这个账号自己的缓存；不清整个游戏角色的共享会话。
+
+        同一个**游戏角色**可能还被其他 QQ / 插件绑定并使用同一份共享登录
+        会话；解绑其中一个账号只应清理它自己的本地缓存和临时键别名，否则会
+        让其他绑定下次请求被迫再次登录（可能把正在游戏的玩家顶下线）。
+        """
+        if account.viewer_id is not None:
+            self.cache.pop((account.viewer_id, account.platform), None)
         if account.platform == Platform.tw_id.value:
             return
         if account.viewer_id is not None:
-            self.shared_sessions.forget(
-                self.shared_sessions.key(account.viewer_id, account.platform)
+            identifier = account.account
+            if not identifier:
+                return
+            pending = self.shared_sessions.pending_key(
+                account.platform, identifier
             )
-        else:
-            self.shared_sessions.forget(
-                self.shared_sessions.resolve_key(self.shared_key(account))
-            )
+            self.shared_sessions.forget(pending)
+            return
+        pending = self.shared_sessions.pending_key(
+            account.platform, self._pending_identifier(account)
+        )
+        self.shared_sessions.forget(pending)
 
     def remember(
         self, account: Account, client: BaseClient, index: Optional[object] = None
@@ -538,7 +638,7 @@ class ClientSession:
         """账号拿到 viewer_id 后，把客户端登记到正确的缓存键。
 
         ``index`` 是刚拉到的 ``LoadIndexResponse``；传入时会记下每日重置时间，
-        到点后自动重登（这是游戏本身的重置，不会顶掉玩家）。B服/渠道服同时
+        到点后按原流程登录（这是游戏本身的重置，不会顶掉玩家）。B服/渠道服同时
         把会话头发布到共享登录会话。
         """
         if account.viewer_id is None:

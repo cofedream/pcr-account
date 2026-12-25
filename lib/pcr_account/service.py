@@ -86,16 +86,19 @@ class AccountService:
         self.settings = settings or AccountSettings.load()
         self.notifier = notifier
         self.store = store or AccountStore(self.settings.db_path)
-        self.session = session or ClientSession(self.store, notifier=notifier)
-        shared = getattr(self.session, "shared_sessions", None)
-        if shared is None:
-            shared = SharedSessions()
-            try:
-                setattr(self.session, "shared_sessions", shared)
-            except Exception:  # pragma: no cover - 只读的自定义会话对象
-                pass
         #: 这个 ``AccountService`` 实例持有的共享登录会话；独立创建的实例互不共享。
-        self.shared_sessions = shared
+        #: 由服务创建并注入给 ``ClientSession``，保证实现与文档/ADR 一致。
+        self.shared_sessions = SharedSessions()
+        if session is None:
+            self.session = ClientSession(
+                self.store,
+                notifier=notifier,
+                shared_sessions=self.shared_sessions,
+            )
+        else:
+            self.session = session
+            # 自定义会话对象也必须使用服务持有的这一份共享会话。
+            self.session.shared_sessions = self.shared_sessions
         self._initialized = False
 
         options = {
@@ -166,13 +169,21 @@ class AccountService:
         return resolve_monitor_account(selector, accounts, default)
 
     async def query(self, account: Account, is_force: bool = False):
-        """返回已登录的客户端；``is_force=True`` 表示显式顶号重登。
+        """返回已登录的客户端；``is_force=True`` 表示显式**强制重登**。
 
         默认路径复用进程内缓存和共享登录会话（B服/渠道服）；共享会话有效时
-        直接采用，不重新登录。会话被顶号时抛 ``SessionTakenOverError``，
-        不会自动重登把正在游戏的玩家踢下线。
+        直接采用，不登录。会话被顶号时抛 ``SessionTakenOverError``，
+        不会自动登录把正在游戏的玩家踢下线。
         """
         return await self.session.query(account, is_force)
+
+    async def query_existing(self, account: Account):
+        """只采用当前已有的登录会话，不登录；没有有效会话时返回 ``None``。
+
+        供后台只读任务使用（例如 support_query 的定时 BOX 刷新），避免
+        “检查会话有效”和“取客户端”之间跨过每日重置时触发登录。
+        """
+        return await self.session.query_existing(account)
 
     def shared_session(self, account: Account) -> Optional[SharedSessionState]:
         """只读读取账号的共享登录会话快照；不触发登录。
@@ -180,14 +191,7 @@ class AccountService:
         台服、以及还没有共享会话时返回 ``None``。后台只读判断可以用它判断
         会话是否有效（``snapshot.is_valid()``）或是否已被顶号失效。
         """
-        getter = getattr(self.session, "shared_session", None)
-        if getter is not None:
-            return getter(account)
-        if account.platform == Platform.tw_id.value:
-            return None
-        if account.viewer_id is None:
-            return None
-        return self.shared_sessions.snapshot(account.viewer_id, account.platform)
+        return self.session.shared_session(account)
 
     async def verify_account(self, account: Account) -> bool:
         """拉一次 index，成功则把游戏昵称写回账号。"""

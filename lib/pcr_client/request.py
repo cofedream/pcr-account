@@ -224,3 +224,61 @@ class SupportUnitChangeSettingRequest(RequestBase):
     @property
     def url(self) -> str:
         return "support_unit/change_setting"
+
+
+class FriendFriendListRequest(RequestBase):
+    @property
+    def url(self) -> str:
+        return "friend/friend_list"
+
+
+class FriendPendingListRequest(RequestBase):
+    @property
+    def url(self) -> str:
+        return "friend/pending_list"
+
+
+class FriendRequestListRequest(RequestBase):
+    @property
+    def url(self) -> str:
+        return "friend/request_list"
+
+
+class FriendRequestRequest(RequestBase):
+    target_viewer_id: int = None
+
+    @property
+    def url(self) -> str:
+        return "friend/request"
+
+
+class FriendAcceptRequest(RequestBase):
+    target_viewer_id: int = None
+
+    @property
+    def url(self) -> str:
+        return "friend/accept"
+
+
+class FriendRejectRequest(RequestBase):
+    target_viewer_id: int = None
+
+    @property
+    def url(self) -> str:
+        return "friend/reject"
+
+
+class FriendCancelRequest(RequestBase):
+    target_viewer_id: int = None
+
+    @property
+    def url(self) -> str:
+        return "friend/cancel"
+
+
+class FriendRemoveRequest(RequestBase):
+    target_viewer_id: int = None
+
+    @property
+    def url(self) -> str:
+        return "friend/remove"

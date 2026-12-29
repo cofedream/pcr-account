@@ -49,10 +49,12 @@ from .runtime import (
 )
 from .store import AccountStore, LegacyImportResult
 from .texts import (
+    NOT_BOUND_TEXT,
     format_account_list,
     format_bind_success,
     format_default_done,
     format_not_bound,
+    format_relogin_done,
     format_unbind_done,
     group_default_accounts,
     is_default_account,
@@ -73,6 +75,7 @@ except PackageNotFoundError:  # 源码目录直接运行（未安装）时的兜
 
 __all__ = [
     "__version__",
+    "NOT_BOUND_TEXT",
     "Account",
     "AccountError",
     "AccountService",
@@ -99,6 +102,7 @@ __all__ = [
     "format_bind_success",
     "format_default_done",
     "format_not_bound",
+    "format_relogin_done",
     "format_unbind_done",
     "get_ready_service",
     "get_service",

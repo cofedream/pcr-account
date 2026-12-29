@@ -18,8 +18,10 @@ from hoshino.typing import CommandSession, CQEvent, HoshinoBot
 from nonebot import NoticeSession, logger, on_command, on_notice, on_startup
 
 from pcr_account import (
+    NOT_BOUND_TEXT,
     configure_service,
     format_bind_success,
+    format_relogin_done,
     split_default_flag,
 )
 from pcr_client import AccessKeyExpiredError, decrypt_access_key
@@ -40,6 +42,7 @@ sv_help = """
 同一个QQ可以绑定多个账号（同一服务器也可以绑多个），绑定指令末尾加「默认」可把它设为默认账号
 【查看绑定账号】查看自己绑定的所有账号，带 [默认] 的账号供指令默认使用
 【切换默认账号+序号】把列表里的某个账号设为默认账号，之后所有指令默认使用它
+【重登pcr】强制重登当前默认账号（会顶掉正在游戏的你），顶号后用它恢复登录
 【解绑账号+服务器或序号】立即删除绑定，如：解绑账号 B服 / 解绑账号 2
 login_id和token群里有提取器
 short_udid、udid和viewer_id也有提取器
@@ -235,6 +238,31 @@ async def switch_default_account_private(session: CommandSession):
     service = await _ensure_ready()
     args = session.current_arg_text or ""
     await session.send(await service.switch_default_text(session.ctx.user_id, args))
+
+
+async def _relogin_text(user_id: int) -> str:
+    service = await _ensure_ready()
+    account = await service.default_account(user_id)
+    if account is None:
+        return NOT_BOUND_TEXT
+    try:
+        await service.query(account, is_force=True)
+    except Exception as e:
+        logger.error(traceback.format_exc())
+        return f"重登失败：{e}"
+    return format_relogin_done(account)
+
+
+@sv.on_fullmatch("重登pcr")
+async def relogin_pcr(bot: HoshinoBot, ev: CQEvent):
+    await bot.send(ev, await _relogin_text(ev.user_id))
+
+
+@on_command("重登pcr")
+async def relogin_pcr_private(session: CommandSession):
+    if session.ctx.detail_type != "private":
+        return
+    await session.send(await _relogin_text(session.ctx.user_id))
 
 
 @on_notice("offline_file")

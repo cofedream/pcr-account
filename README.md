@@ -175,6 +175,26 @@ print(index.user_info.viewer_id, index.user_info.user_name)
 
 `pcr_client` **不 import hoshino / nonebot**，协议与 bot 解耦。`httpx.AsyncClient` 用惰性创建，避免 import 阶段被代理环境变量（如 `socks://`）打断。
 
+#### 好友协议（B服 / 渠道服）
+
+`BaseClient`（`BCRClient` 的基类）提供好友协议便捷方法，按现有的 `callapi` + `parse_obj` 模式转发并返回对应响应模型：
+
+| 方法 | 端点 | 请求参数 |
+| --- | --- | --- |
+| `friend_list()` | `friend/friend_list` | — |
+| `friend_pending_list()` | `friend/pending_list` | — |
+| `friend_request_list()` | `friend/request_list` | — |
+| `friend_request(target_viewer_id)` | `friend/request` | `target_viewer_id` |
+| `friend_accept(target_viewer_id)` | `friend/accept` | `target_viewer_id` |
+| `friend_reject(target_viewer_id)` | `friend/reject` | `target_viewer_id` |
+| `friend_cancel(target_viewer_id)` | `friend/cancel` | `target_viewer_id` |
+| `friend_remove(target_viewer_id)` | `friend/remove` | `target_viewer_id` |
+
+- 响应模型复用已有的 `FriendInfo`、`CampaignTarget`、`UnitDataForView`；五个写操作（`friend/request` 除外，它解析 `favorite_unit`）的响应为空模型。
+- `friend/pending_list` / `friend/request_list` 的收发方向与真实响应字段尚未在 B 服验证；协议层只按 autopcr 的生成模型解析字段，不承诺未确认的字段语义。
+- 台服未验证。好友功能只支持 B服 / 渠道服，平台限制由 `pcr-friends` 插件负责，`pcr_client` 的好友方法不额外做平台分支。
+- 只包含上述查询与写操作端点，不包含 `friend/search`、好友对战、好友任务等范围外协议。
+
 ### pcr_account：多账号与会话
 
 ```python
@@ -457,6 +477,7 @@ pytest -q
 - 共享登录会话：状态与键、临时键合并、采用/发布、串行锁与登录锁重入、登录权检查、客户端接入、顶号/每日重置/网络错误、实例隔离与进程级单例共享；
 - 进程级单例：多插件拿到同一个 `AccountService`、同一份登录缓存与共享登录会话；
 - `pcr_client` 的纯逻辑（版本缓存、过码配置、服务器选择、`check_client` 重试、SDK 登录设备指纹覆盖）；
+- `pcr_client` 好友协议：请求 URL 与 `target_viewer_id` 序列化、响应解析（含 `favorite_unit`）、空响应、`BaseClient` 方法转发与错误原样抛出；
 - 库不 import hoshino / nonebot 的隔离测试。
 
 ## 后续

@@ -26,6 +26,14 @@ from .request import (
     ProfileGetRequest,
     SupportUnitChangeSettingRequest,
     SupportUnitGetSettingRequest,
+    FriendFriendListRequest,
+    FriendPendingListRequest,
+    FriendRequestListRequest,
+    FriendRequestRequest,
+    FriendAcceptRequest,
+    FriendRejectRequest,
+    FriendCancelRequest,
+    FriendRemoveRequest,
 )
 from .response import (
     LoadIndexResponse,
@@ -45,6 +53,14 @@ from .response import (
     ProfileGetResponse,
     SupportUnitChangeSettingResponse,
     SupportUnitGetSettingResponse,
+    FriendFriendListResponse,
+    FriendPendingListResponse,
+    FriendRequestListResponse,
+    FriendRequestResponse,
+    FriendAcceptResponse,
+    FriendRejectResponse,
+    FriendCancelResponse,
+    FriendRemoveResponse,
 )
 
 
@@ -241,3 +257,45 @@ class BaseClient:
             )
         )
         return SupportUnitChangeSettingResponse.parse_obj(response)
+
+    async def friend_list(self) -> FriendFriendListResponse:
+        response = await self.callapi(FriendFriendListRequest())
+        return FriendFriendListResponse.parse_obj(response)
+
+    async def friend_pending_list(self) -> FriendPendingListResponse:
+        response = await self.callapi(FriendPendingListRequest())
+        return FriendPendingListResponse.parse_obj(response)
+
+    async def friend_request_list(self) -> FriendRequestListResponse:
+        response = await self.callapi(FriendRequestListRequest())
+        return FriendRequestListResponse.parse_obj(response)
+
+    async def friend_request(self, target_viewer_id: int) -> FriendRequestResponse:
+        response = await self.callapi(
+            FriendRequestRequest(target_viewer_id=target_viewer_id)
+        )
+        return FriendRequestResponse.parse_obj(response)
+
+    async def friend_accept(self, target_viewer_id: int) -> FriendAcceptResponse:
+        response = await self.callapi(
+            FriendAcceptRequest(target_viewer_id=target_viewer_id)
+        )
+        return FriendAcceptResponse.parse_obj(response)
+
+    async def friend_reject(self, target_viewer_id: int) -> FriendRejectResponse:
+        response = await self.callapi(
+            FriendRejectRequest(target_viewer_id=target_viewer_id)
+        )
+        return FriendRejectResponse.parse_obj(response)
+
+    async def friend_cancel(self, target_viewer_id: int) -> FriendCancelResponse:
+        response = await self.callapi(
+            FriendCancelRequest(target_viewer_id=target_viewer_id)
+        )
+        return FriendCancelResponse.parse_obj(response)
+
+    async def friend_remove(self, target_viewer_id: int) -> FriendRemoveResponse:
+        response = await self.callapi(
+            FriendRemoveRequest(target_viewer_id=target_viewer_id)
+        )
+        return FriendRemoveResponse.parse_obj(response)

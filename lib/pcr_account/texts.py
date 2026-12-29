@@ -43,6 +43,8 @@ DEFAULT_FLAG_TOKENS = ("默认", "[默认]", "设为默认", "作为默认")
 
 DEFAULT_MARKER = "[默认]"
 
+NOT_BOUND_TEXT = "你还没有绑定账号。发送【绑定账号帮助】查看绑定方式。"
+
 UNBIND_USAGE = (
     "请指定要解绑的账号：可以填服务器名，也可以填【查看绑定账号】列表里的序号\n"
     "例如：解绑账号 B服 / 解绑账号 2\n"
@@ -121,7 +123,7 @@ def format_account_line(index: int, account) -> str:
 def format_account_list(accounts: Iterable) -> str:
     accounts = sort_accounts(accounts)
     if not accounts:
-        return "你还没有绑定账号。发送【绑定账号帮助】查看绑定方式。"
+        return NOT_BOUND_TEXT
     lines = [f"你当前绑定的账号（共 {len(accounts)} 个）："]
     lines.extend(
         format_account_line(index, account)
@@ -149,6 +151,11 @@ def format_bind_success(account, default_account=None) -> str:
 
 def format_default_done(account) -> str:
     return f"已将默认账号切换为：{_account_label(account)} {DEFAULT_MARKER}"
+
+
+def format_relogin_done(account) -> str:
+    """强制重登成功提示：说明这次重登的是哪个默认账号。"""
+    return f"重登成功：{_account_label(account)}"
 
 
 def format_selector_unknown(text: str) -> str:
@@ -215,7 +222,7 @@ def resolve_monitor_account(
     if token in MONITOR_DEFAULT_TOKENS:
         account = default_account or pick_default_account(accounts)
         if account is None:
-            return None, "你还没有绑定账号。发送【绑定账号帮助】查看绑定方式。"
+            return None, NOT_BOUND_TEXT
         return account, None
     return resolve_account_selector(token, accounts)
 

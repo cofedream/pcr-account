@@ -324,3 +324,40 @@ class SupportUnitChangeSettingResponse(BaseModel):
     support_time_bonus: List[InventoryInfo] = None
     support_count_bonus: List[InventoryInfo] = None
     add_present_count: int = None
+
+
+class FriendFriendListResponse(BaseModel):
+    friend_list: List[FriendInfo] = None
+    campaign_target_list: List[CampaignTarget] = None
+
+
+class FriendPendingListResponse(BaseModel):
+    pending_list: List[FriendInfo] = None
+    friend_num: int = None
+    campaign_target_list: List[CampaignTarget] = None
+
+
+class FriendRequestListResponse(BaseModel):
+    request_list: List[FriendInfo] = None
+    friend_num: int = None
+    campaign_target_list: List[CampaignTarget] = None
+
+
+class FriendRequestResponse(BaseModel):
+    favorite_unit: UnitDataForView = None
+
+
+class FriendAcceptResponse(BaseModel):
+    pass
+
+
+class FriendRejectResponse(BaseModel):
+    pass
+
+
+class FriendCancelResponse(BaseModel):
+    pass
+
+
+class FriendRemoveResponse(BaseModel):
+    pass

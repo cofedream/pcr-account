@@ -173,6 +173,7 @@ print(index.user_info.viewer_id, index.user_info.user_name)
 - `TWClient`：台服，构造参数 `(short_udid, udid, viewer_id)`；
 - `get_access_key(bili_account, bili_password, qq_id, notifier=..., device=...)`：B站帐密换 `(uid, access_key)`，需要时自动过码；`device` 可选，用来覆盖 SDK 登录请求体里的设备指纹（imei / udid / android_id / mac / buvid / model / dp 等）；
 - `check_client(client)`：拉一次 `load_index`，网络错误重试 3 次；
+- 游戏维护：`callapi` 在 `server_error` 分支**先判维护**（`result_code` 101 或 2700–2999，或 `server_error.title`/`message` 含「维护」），命中时抛 `MaintenanceError`（`open_time` 有值时文案为 `游戏维护中，预计 {open_time} 开服`，否则 `游戏正在维护中，请耐心等待维护完成。`），不标记会话失效、不把共享登录会话标 `invalidated`，只记 WARNING；`is_maintenance(result_code, title="", message="")` 是同一套判定的公开函数，`check_dangerous` 兜底也先判维护，不会转成 `NeedRefreshError`；
 - `configure(...)`：数据目录、版本号、过码配置、通知回调；不调用也能用默认值（`~/.pcr_client`）。
 
 `pcr_client` **不 import hoshino / nonebot**，协议与 bot 解耦。`httpx.AsyncClient` 用惰性创建，避免 import 阶段被代理环境变量（如 `socks://`）打断。
@@ -223,6 +224,7 @@ account, error = await service.select_account(qq, "2")
 - 登录成功后客户端按 `(游戏ID, 服务器)` 缓存在进程内，`verify_ttl`（默认 300 秒）内直接复用，**不再请求游戏服**。以前每条指令都会拉一次完整的 `load_index`，现在最多每 5 分钟一次。
 - 超过 TTL 才做一次探活；探活遇到网络错误时保留缓存、不登录，把客户端直接交给调用方。
 - 玩家自己登录游戏会让机器人的会话失效（服务端返回 201 / 4 / 6002，或消息里带「回到标题界面」）。这时 `query()` **不会自动登录**，而是抛 `SessionTakenOverError`——自动登录会把正在游戏的玩家踢下线。
+- 游戏维护**不是会话失效**：维护期间 `callapi` 抛 `MaintenanceError`，不会置 `session_invalid`、不会把共享登录会话标成 `invalidated`，`query()`/`login()` 也不会调用 `get_access_key` 续期或触发过码，异常原样上抛给调用方。维护判定看 `tool/sdk_login` 等响应的 `result_code`（101、2700–2999）或「维护」文案；`source_ini/get_maintenance_status` 在维护期间不一定返回 `maintenance_message`（`login_stop` 也可能为 0），所以不能只依赖它。`check_maintenance()` 的文案里没有开服时间时抛通用文案的 `MaintenanceError`，不会崩溃。
 - 每天 5:00 的每日重置也会让旧会话失效，但那是游戏本身的重置：登录时记下 `load_index` 的 `daily_reset_time`，到点后按原流程登录，不会顶掉玩家。
 - 明确要**强制重登**（可能把玩家顶号）的调用方传 `is_force=True`（绑定、用户主动发起的监控启动等）；进程重启后内存缓存丢失，第一次查询会按正常流程登录。
 - B服 / 渠道服的登录会话同时登记在**共享登录会话**里（见下节）。共享会话有效时，`query()` 直接创建或复用 `BCRClient` 并采用共享会话，不执行 B 站登录或完整游戏登录；登录成功后发布会话头、`viewer_id`、`expires_at` 并清除 `invalidated`。顶号时共享会话也会被标记 `invalidated`。
@@ -252,7 +254,7 @@ service = AccountService(settings, store=store, session=session)
 - 每份共享会话有一把可重入的异步锁：请求在锁内「**采用** → 发送 → **发布**」，登录在锁内「检查 → 登录 → 发布」。登录任务里的嵌套请求可以重入锁，不会自锁；登录进行中的嵌套请求不采用/发布中间状态，所以登录失败不会把共享会话误标为有效。
 - 登录权还在服务器范围内串行（同一服务器同一时刻只有一次登录）。登录前 `viewer_id` 未知，临时键无法提前对应到正式键；按服务器排队后，临时键登录与正式键登录不会并发，后取得登录权的一方会重新检查是否已有有效会话，不会做第二次登录。
 - 共享会话有效时，`query()` 不完整登录；有响应后由绑定的 `BCRClient` 自动采用/回写。没有共享会话、或每日重置后 `expires_at` 已过时，按原流程在登录锁内登录并发布新会话（即使之前带 `invalidated`，每日重置后的登录也会清除它）。
-- **顶号**（201 / 4 / 6002、「回到标题界面」、探活失败且未到每日重置）会把共享会话标记 `invalidated`。默认 `query()` 抛 `SessionTakenOverError` 且不自动登录（不**强制重登**）；`is_force=True` 允许**强制重登**并发布新会话。网络错误保留共享会话、不标记失效、不登录。
+- **顶号**（201 / 4 / 6002、「回到标题界面」、探活失败且未到每日重置）会把共享会话标记 `invalidated`。默认 `query()` 抛 `SessionTakenOverError` 且不自动登录（不**强制重登**）；`is_force=True` 允许**强制重登**并发布新会话。网络错误保留共享会话、不标记失效、不登录。**维护**（`MaintenanceError`）不标记失效、不登录、不续期，共享会话保持原样。
 - 解绑账号（`forget`）只清该账号自己的本地缓存与临时键别名，**不会**清掉整个游戏角色的共享会话（同一角色可能还被其他 QQ / 插件共用）；`AccountService.close()` 清空全部共享会话。共享会话只在进程内，不落盘、不跨进程。
 
 只读判断（例如 support_query 的后台刷新、kanna 的 `live_session`）不触发登录：

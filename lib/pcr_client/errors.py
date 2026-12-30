@@ -59,9 +59,68 @@ class TutorialError(Exception):
         super().__init__("该账号没过完教程!")
 
 
+MAINTENANCE_OPEN_TIME_TEXT = "游戏维护中，预计 {open_time} 开服"
+MAINTENANCE_GENERIC_TEXT = "游戏正在维护中，请耐心等待维护完成。"
+#: 维护响应（``server_error``）里用来兜底识别的关键字。
+MAINTENANCE_MESSAGE_HINT = "维护"
+
+
+def _result_code_int(result_code: object) -> int | None:
+    """把枚举 / 整型 / 字符串形式的 ``result_code`` 转成整数。"""
+    value = getattr(result_code, "value", result_code)
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def is_maintenance(
+    result_code: object, title: object = "", message: object = ""
+) -> bool:
+    """判断一次 API 响应是不是「游戏维护」，而不是会话失效或业务错误。
+
+    判定依据与客户端 11.7.2 的 ``CuteNetworkDefine`` 保持一致：
+
+    - ``result_code`` 为 ``101``（``RESULT_CODE_MAINTENANCE_COMMON``）；
+    - ``result_code`` 在 ``2700..2999``（``RESULT_CODE_MAINTENANCE_FROM..TO``）；
+    - ``server_error.title`` 或 ``message`` 含「维护」。
+
+    维护期间 ``server_error`` 可能同时带 ``status == 3``（会话失效的标志），
+    所以调用方必须先判维护，再判 :func:`is_session_expired`。
+    """
+    code = _result_code_int(result_code)
+    if code is not None:
+        if code == CuteResultCode.RESULT_CODE_MAINTENANCE_COMMON.value:
+            return True
+        if (
+            CuteResultCode.RESULT_CODE_MAINTENANCE_FROM.value
+            <= code
+            <= CuteResultCode.RESULT_CODE_MAINTENANCE_TO.value
+        ):
+            return True
+    if MAINTENANCE_MESSAGE_HINT in str(title or ""):
+        return True
+    if MAINTENANCE_MESSAGE_HINT in str(message or ""):
+        return True
+    return False
+
+
 class MaintenanceError(Exception):
-    def __init__(self, message: str):
-        super().__init__(f"维护中，预计{message}开服")
+    """游戏正在维护。
+
+    维护不是会话失效：不能标记客户端/共享登录会话失效，也不能触发凭据续期
+    或过码。``open_time`` 是开服时间（已知时），``detail`` 保留原始说明文案。
+    """
+
+    def __init__(self, open_time: object = None, detail: str = ""):
+        self.open_time = open_time
+        self.detail = detail
+        text = (
+            MAINTENANCE_OPEN_TIME_TEXT.format(open_time=open_time)
+            if open_time
+            else MAINTENANCE_GENERIC_TEXT
+        )
+        super().__init__(text)
 
 
 class DetailHttpError(Exception):

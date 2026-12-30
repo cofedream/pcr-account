@@ -50,6 +50,7 @@ from .errors import (
     SessionExpiredError,
     TutorialError,
     UnknowError,
+    is_maintenance,
     is_session_expired,
 )
 from .platforms import GamePlatform, Platform
@@ -95,6 +96,7 @@ __all__ = [
     "decryptxml",
     "get_access_key",
     "get_config",
+    "is_maintenance",
     "is_session_expired",
     "load_token_config",
     "pcrclient",

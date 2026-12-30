@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.3
+
+- 修复维护期间 `tool/sdk_login` 的维护响应（`result_code=101` / `status=3` / 标题「维护」）被误判为**会话失效**，继而触发 `NeedRefreshError` → `access_key` 续期/过码循环的问题：
+  - 新增 `is_maintenance(result_code, title="", message="")`：`result_code` 为 `101` 或 `2700..2999`，或 `title`/`message` 含「维护」时判定为维护；
+  - `BCRClient.callapi` / `TWClient.callapi` 先判维护：抛 `MaintenanceError`，不置 `session_invalid`、不使共享登录会话失效、日志记 `WARNING` 而非 `ERROR`；维护判定优先于 `is_session_expired` 与预期业务错误分支；
+  - `check_dangerous` 不再把维护 `ApiException` 转成 `NeedRefreshError`；`check_maintenance` 对没有开服时间的维护文案不再抛异常；
+  - `MaintenanceError(open_time=None, detail="")` 提供可读文案（有开服时间时带时间）；维护错误不触发 `get_access_key` 续期或过码，异常原样上抛。
+- 新增维护分类、共享会话保持有效、会话层不续期/不缓存/不发布会话等离线测试；README 记录维护语义。
+
 ## 0.3.2
 
 - 调整 `clan_battle/top` 这类「会话失效响应可能是业务错误」请求的日志级别：预期的行会币过期等业务错误记 `WARNING`，不再记成 `ERROR`；真正的会话失效仍记 `ERROR`。行为不变：不标记共享会话失效，交由调用方刷新数据后重试。

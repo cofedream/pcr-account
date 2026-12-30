@@ -21,12 +21,16 @@ from typing import List, Optional, Tuple
 
 from loguru import logger
 
+import pcr_client as _pcr_client
 from pcr_client import (
     CaptchaNotifier,
     Platform,
+    TWLoginCredentials,
+    TWLoginResult,
     check_client,
     configure,
     get_access_key,
+    login_tw_with_transition_code,
 )
 from .errors import BindError
 from .models import Account, RefreshAccount
@@ -47,11 +51,96 @@ from .texts import (
     resolve_unbind_target,
 )
 
+#: import 时拿到的协议层引继登录入口，用来识别调用方/测试是否替换了它。
+_IMPORTED_TW_LOGIN = login_tw_with_transition_code
+
 __all__ = [
     "AccountService",
     "BindOutcome",
     "PlayerPrefsOutcome",
 ]
+
+#: 引继已提交、目标账号复核失败时给用户的固定提示。此时账号可能已经换绑到
+#: 新 UDID，旧的三要素已失效；引继码本身仍然可用，不能让用户丢弃它。
+TW_TRANSITION_RETRY_HINT = "引继可能已完成，请用同一引继码重试"
+
+#: 与协议层一致的引继密码长度上限。
+TW_TRANSITION_MAX_PASSWORD_LENGTH = 512
+
+TW_TRANSITION_FAILED_PREFIX = "台服引继绑定失败："
+
+
+def _normalize_tw_viewer_id(viewer_id: object) -> Tuple[str, int]:
+    """校验玩家 ID，返回（传给协议层的字符串形式, 整数形式）。"""
+    text = str(viewer_id).strip()
+    if not text.isdigit() or not (6 <= len(text) <= 12):
+        raise BindError(
+            f"{TW_TRANSITION_FAILED_PREFIX}玩家 ID 应为 6-12 位数字，请核对后重试"
+        )
+    try:
+        value = int(text)
+    except ValueError:
+        raise BindError(
+            f"{TW_TRANSITION_FAILED_PREFIX}玩家 ID 应为 6-12 位数字，请核对后重试"
+        ) from None
+    if value <= 0:
+        raise BindError(
+            f"{TW_TRANSITION_FAILED_PREFIX}玩家 ID 应为 6-12 位数字，请核对后重试"
+        )
+    return text, value
+
+
+def _validate_tw_transition_password(transfer_password: object) -> str:
+    """校验引继密码；引继密码只用于本次请求，不落库、不进日志或异常。"""
+    if not isinstance(transfer_password, str) or transfer_password == "":
+        raise BindError(f"{TW_TRANSITION_FAILED_PREFIX}请输入引继密码")
+    if len(transfer_password) > TW_TRANSITION_MAX_PASSWORD_LENGTH:
+        raise BindError(
+            f"{TW_TRANSITION_FAILED_PREFIX}引继密码长度超出限制，请核对后重试"
+        )
+    return transfer_password
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    """兜底脱敏：协议层本不该带出密码，这里保证展示文案里一定没有它。"""
+    if secret:
+        text = text.replace(secret, "***")
+    return text
+
+
+def _tw_transition_failure_text(exc: BaseException, transfer_password: str) -> str:
+    """把协议层异常转成可直接展示的失败文案，绝不带出引继密码。
+
+    协议层在引继提交后的复核阶段失败时会附带 ``chain_submitted=True`` 和
+    固定提示；若异常只带了标记没带提示，这里补上，避免用户以为账号没换绑。
+    """
+    message = _redact_secret(str(exc).strip(), transfer_password)
+    if not message:
+        message = "台服引继登录失败，请稍后重试"
+    if not message.startswith(TW_TRANSITION_FAILED_PREFIX):
+        message = f"{TW_TRANSITION_FAILED_PREFIX}{message}"
+    if getattr(exc, "chain_submitted", False) and not (
+        TW_TRANSITION_RETRY_HINT in message or "同一引继码" in message
+    ):
+        message = f"{message}；{TW_TRANSITION_RETRY_HINT}"
+    return message
+
+
+def _tw_result_credentials(result: "TWLoginResult") -> Optional["TWLoginCredentials"]:
+    """取协议层返回的新三要素；字段缺失时不伪造成功。"""
+    return getattr(result, "credentials", None)
+
+
+def _tw_login_function():
+    """取当前可用的协议层引继登录入口。
+
+    正常运行时就是 ``from pcr_client import login_tw_with_transition_code``
+    导入的函数；如果调用方/测试替换了本模块的同名属性，或替换了
+    ``pcr_client`` 的导出，这里都能拿到替换后的入口。
+    """
+    if login_tw_with_transition_code is not _IMPORTED_TW_LOGIN:
+        return login_tw_with_transition_code
+    return getattr(_pcr_client, "login_tw_with_transition_code", None)
 
 
 @dataclass
@@ -299,6 +388,118 @@ class AccountService:
             account,
             want_default=want_default,
             failure="绑定失败，请检查你的获取的数据是否完整并重试",
+        )
+
+    async def bind_by_tw_transition(
+        self,
+        user_id: int,
+        viewer_id: object,
+        transfer_password: str,
+        want_default: bool = False,
+    ) -> BindOutcome:
+        """台服「玩家 ID + 引继密码」绑定：走协议层引继登录后保存新三要素。
+
+        - 引继密码只用于本次请求，绝不写入 account / refreshaccount 表、日志或异常；
+        - 成功后直接复用协议层最后一步已经登录并校验过的 client / index，调用
+          ``session.remember``，不会再次 ``session.query(force=True)`` 或
+          ``check_client``（每次引继都会换绑新 UDID，重复登录会再次换绑）；
+        - 失败时不新增、不改写账号库；引继提交后的复核失败会提示「引继可能已完成，
+          请用同一引继码重试」；
+        - 同一 QQ 已有同 viewer_id 的台服记录时原地更新（store 按平台 + 游戏 ID 匹配）。
+        """
+        viewer_text, target_viewer = _normalize_tw_viewer_id(viewer_id)
+        password = _validate_tw_transition_password(transfer_password)
+        login = _tw_login_function()
+        if login is None:  # pragma: no cover - 旧版依赖
+            raise BindError(
+                f"{TW_TRANSITION_FAILED_PREFIX}"
+                "当前 pcr_client 版本不支持台服引继登录，请升级后重试"
+            )
+
+        try:
+            result: TWLoginResult = await login(viewer_text, password)
+        except Exception as exc:
+            # 用户只需要可读文案；不链式保留原始 traceback，避免把协议细节
+            # （以及万一混入的凭据）带到外层日志里。
+            raise BindError(
+                _tw_transition_failure_text(exc, password)
+            ) from None
+
+        credentials = _tw_result_credentials(result)
+        client = getattr(result, "client", None)
+        index = getattr(result, "index", None)
+        if credentials is None or client is None or index is None:
+            raise BindError(
+                f"{TW_TRANSITION_FAILED_PREFIX}"
+                "协议层返回的登录结果不完整，账号未修改，请重试"
+            )
+
+        try:
+            result_viewer = int(getattr(credentials, "viewer_id", None))
+        except (TypeError, ValueError):
+            raise BindError(
+                f"{TW_TRANSITION_FAILED_PREFIX}"
+                "协议层返回的玩家 ID 无效，账号未修改，请重试"
+            ) from None
+        if result_viewer != target_viewer:
+            raise BindError(
+                f"{TW_TRANSITION_FAILED_PREFIX}"
+                "引继结果与目标玩家 ID 不一致，账号未修改，请核对后重试"
+            )
+
+        udid = str(getattr(credentials, "udid", "") or "").strip()
+        short_udid = str(getattr(credentials, "short_udid", "") or "").strip()
+        if not udid or not short_udid:
+            raise BindError(
+                f"{TW_TRANSITION_FAILED_PREFIX}"
+                "协议层返回的三要素不完整，账号未修改，请重试"
+            )
+
+        user_info = getattr(index, "user_info", None)
+        index_viewer = getattr(user_info, "viewer_id", None)
+        if index_viewer is not None:
+            try:
+                index_viewer_value = int(index_viewer)
+            except (TypeError, ValueError):
+                raise BindError(
+                    f"{TW_TRANSITION_FAILED_PREFIX}"
+                    "协议层返回的账号资料无效，账号未修改，请重试"
+                ) from None
+            if index_viewer_value != target_viewer:
+                raise BindError(
+                    f"{TW_TRANSITION_FAILED_PREFIX}"
+                    "引继后账号校验不一致，账号未修改，请核对后重试"
+                )
+        name = str(getattr(user_info, "user_name", "") or "").strip() or "台服玩家"
+
+        account = Account(
+            user_id=user_id,
+            platform=Platform.tw_id.value,
+            viewer_id=target_viewer,
+            account=short_udid,
+            password=udid,
+            name=name,
+            is_default=1 if want_default else 0,
+        )
+        values = _dump(account)
+        # 引继绑定没有任何续期帐密：清掉同 viewer 旧记录可能残留的 refresh，
+        # 也绝不把引继密码写进去。allow_others 属于用户设置，原地更新时保留。
+        values["refresh"] = None
+        values["is_default"] = 1 if want_default else 0
+        values.pop("allow_others", None)
+
+        saved = await self.store.add_account(user_id, values)
+        if saved is None:
+            saved = account
+
+        # 引继最后一步已经完成目标账号登录校验，直接复用该 client/index。
+        self.session.remember(saved, client, index)
+        logger.info(
+            f"pcr账号：QQ {user_id} 已通过引继绑定台服账号"
+        )
+        return BindOutcome(
+            account=saved,
+            default=await self.store.query_default_account(user_id),
         )
 
     async def _finish_bind(

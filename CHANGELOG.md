@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+台服「玩家 ID + 引继密码」引继登录与绑定：
+
+- `pcr_client` 新增 `login_tw_with_transition_code(viewer_id, transfer_password, *, server_id=None, udid_factory=None, http_client=None)`：匿名游客注册 → 游客正式会话 → 引继目标账号 → 目标新会话复核，最后以目标账号拉一次 `load_index`。成功返回 `TWLoginResult`（`credentials` 为本次引继得到的新三要素、`client` 为已完成目标 `load_index` 的 `TWClient`、`index` 为 `LoadIndexResponse`）；顶层同时导出 `TWLoginCredentials`、`TWLoginResult`。
+- 引继登录安全约束：引继密码只用于本次请求，只以协议要求的摘要形式进入请求体，不写入日志、异常文案或返回值；引继提交之后的复核失败会带 `chain_submitted=True` 与「引继可能已完成，请用同一引继码重试」，`result_code=208` 映射为稍后使用同一引继码重试的可读提示。
+- 台服客户端与版本隔离：`TWClient` 仍用于三要素直登，新增可选 `server_id`（不传时按 `viewer_id` 首位推断）与 `http_client`；台服 APP-VER 改为独立配置 `tw_version`（默认 `DEFAULT_TW_VERSION`），不再读写国服 `version.txt`，可用 `configure(tw_version=...)` 覆盖；台服 APP/Unity 版本与游客/登录阶段 RES-VER 由台服常量维护；台服 HTTPS 恢复 TLS 证书校验。
+- `pcr_account` 新增 `AccountService.bind_by_tw_transition(user_id, viewer_id, transfer_password, want_default=False)`：成功后保存新三要素，并直接复用协议层已登录的 `client` / `index`（`ClientSession.remember`），不再二次登录，避免重复引继换绑；引继密码不落库、不写 `refreshaccount`、不进日志或异常文案；失败不新增、不改写账号库；同一 QQ 同一 `viewer_id` 原地更新；旧的三要素绑定 `bind_by_tw` 继续可用。
+- 机器人新增 `台引继绑定账号 玩家ID 引继密码 [默认]` 指令：只注册这一个名字、无别名，参数错误返回帮助；`BindError` 文案原样展示且不打印 traceback；帮助文本与 README 说明建议私聊使用、引继密码不保存、每次成功引继会创建新 UDID 并使旧三要素失效、复核失败需用同一引继码重试。
+- 目标账号资料（`user_info.viewer_id`）也在引继提交后的复核范围内；成功日志不记录玩家 ID。新增协议层引继登录、账号层引继绑定与机器人指令的离线测试，覆盖会话复用、引继密码脱敏/不落库、失败不改库、版本隔离与 TLS 校验；README 补充台服两种绑定方式、引继语义、库 API 与版本/TLS 说明。
+- 修复台服 PlayerPrefs 导入：当前版本把 `VIEWER_ID` / `SHORT_UDID` 存为 `*_lowBits/_highBits`，原 `decryptxml(..., tw)` 会因缺少旧键名而失败，且 `parse_playerprefs()` 映射的 `account/password` 与 `TWClient` 所需顺序相反。新增 `decode_tw_playerprefs(content)`（兼容当前位拆分格式与旧直接字段格式），`decryptxml(..., tw)` 现返回 `(short_udid, udid, viewer_id, server_id)`，`parse_playerprefs()` 正确产出 `account=short_udid`、`password=udid(32 hex)`；补充合成夹具测试，渠道服解析保持不变。README 记录台服三要素即持久凭据、`SID` 不是持久令牌，以及 PlayerPrefs 解析说明。
+
 ## 0.3.3
 
 - 修复维护期间 `tool/sdk_login` 的维护响应（`result_code=101` / `status=3` / 标题「维护」）被误判为**会话失效**，继而触发 `NeedRefreshError` → `access_key` 续期/过码循环的问题：

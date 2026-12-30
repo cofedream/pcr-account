@@ -7,7 +7,7 @@
 ```text
 pcr-account/
 ├── __init__.py          # Hoshino 插件入口（壳）：只 import 已安装的 pcr_account
-├── service.py           # Service("账号管理") + 绑定/查看/切换默认/解绑/上传文件/重登pcr 指令
+├── service.py           # Service("账号管理") + 绑定/查看/切换默认/解绑/上传文件/台服引继绑定/重登pcr 指令
 ├── lib/
 │   ├── pcr_client/      # 纯协议层：B站 SDK 登录 + 游戏客户端（不 import bot 框架）
 │   └── pcr_account/     # 账号层：多账号、默认账号、续期、登录会话（不 import bot 框架）
@@ -66,8 +66,10 @@ from pcr_account import AccountService, AccountSettings
 pcr_account/
 ├── pcr_account.db       # 账号库（account + refreshaccount 两张表）
 ├── token.json           # 可选：路路 / 怡宝过码 token
-└── version.txt          # 游戏版本号缓存，登录时自动更新
+└── version.txt          # 国服（B服 / 渠道服）游戏版本号缓存，登录时自动更新；台服不读写
 ```
+
+`version.txt` 只缓存 B服 / 渠道服的 APP-VER。台服的 APP-VER 由 `configure(tw_version=...)` 单独设置（默认 `DEFAULT_TW_VERSION`），既不读取也不写入 `version.txt`，因此国服版本更新不会连带改坏台服请求头。
 
 可以用环境变量覆盖：
 
@@ -128,6 +130,7 @@ await store.close()
 【B绑定账号 uid access_key】B服非帐密方式
 【渠绑定账号 login_id token】渠道服
 【台绑定账号 short_udid udid viewer_id】台服
+【台引继绑定账号 玩家ID 引继密码】台服（玩家 ID + 引继密码，建议私聊使用）
 【查看绑定账号】
 【切换默认账号 序号】
 【重登pcr】强制重登默认账号（会顶掉正在游戏的你）
@@ -136,7 +139,10 @@ await store.close()
 
 - 同一个 QQ 可以绑多个账号，同一服务器也可以绑多个；
 - 绑定指令末尾加「默认」可把它设为默认账号；第一个绑定的账号自动成为默认；
-- 也支持上传 `v2.playerprefs` / `base.track` 文件绑定；
+- 台服支持两种绑定：旧的 `台绑定账号 short_udid udid viewer_id` 三要素绑定继续可用，直登不会换绑 UDID；`台引继绑定账号 玩家ID 引继密码 [默认]` 用「玩家 ID + 引继密码」走引继登录，成功后保存本次引继得到的新三要素；
+- `台引继绑定账号` 只注册这一个名字，没有别名；参数个数不对时返回帮助文本。引继密码等同于账号凭据，**只用于本次引继登录，不写入账号库、日志或异常文案**；绑定成功后账号库里保存的是新三要素，不包含引继密码。指令文本会经过聊天平台，**建议私聊使用**，避免引继密码留在群聊记录里；
+- **每次成功引继都会创建新的 UDID 并把目标账号引继过去，旧的 `short_udid` / `udid` 三要素随即失效**；同一游戏角色在其他 QQ 或插件里保存的旧三要素也会失效，需要重新绑定。失败时若提示「引继可能已完成，请用同一引继码重试」，说明引继可能已经换绑，请用**同一引继码（引继密码）**重试，不要以为绑定没有发生；
+- 也支持上传 `v2.playerprefs` / `base.track` 文件绑定；台服 PlayerPrefs 的当前格式（`VIEWER_ID_lowBits` / `_highBits`、`SHORT_UDID_lowBits` / `_highBits`、`UDID`、`TW_SERVER_ID`）会被正确还原为三要素，旧的直接 `VIEWER_ID` / `SHORT_UDID` 格式也兼容；
 - 私聊和群里都可以用，账号信息建议私聊查看。
 - `【重登pcr】` 只操作发送者的**默认账号**，群聊和私聊都能用；它是顶号后的人工恢复入口，会**强制重登**并可能顶掉正在游戏的你，不做二次确认。只注册 `重登pcr` 这一个名字，没有 `登录` / `重登` / `重新登录` 别名；帮助文本在账号管理里，不单独提供帮助指令。
 
@@ -150,10 +156,13 @@ await store.close()
 from pcr_client import (
     BCRClient,
     TWClient,
+    TWLoginCredentials,
+    TWLoginResult,
     Platform,
     check_client,
     configure,
     get_access_key,
+    login_tw_with_transition_code,
 )
 
 configure(
@@ -170,13 +179,38 @@ print(index.user_info.viewer_id, index.user_info.user_name)
 ```
 
 - `BCRClient`：B服 / 渠道服，构造参数 `(uid, access_key, platform, channel=1, version=None)`；`platform` 是账号库的服务器编号（B服 0 / 渠道服 1），`channel` 会透传给游戏 `sdk_login`，`version` 可覆盖这个客户端的 `APP-VER`；
-- `TWClient`：台服，构造参数 `(short_udid, udid, viewer_id)`；
+- `TWClient`：台服三要素直登，构造参数 `(short_udid, udid, viewer_id, *, server_id=None, http_client=None)`；`server_id` 不传时按 `viewer_id` 首位推断，`http_client` 可注入测试替身 / 共享连接池。`APP-VER` 读台服独立配置 `tw_version`（默认 `DEFAULT_TW_VERSION`），不跟随国服版本；HTTPS 正常校验 TLS 证书；
 - `get_access_key(bili_account, bili_password, qq_id, notifier=..., device=...)`：B站帐密换 `(uid, access_key)`，需要时自动过码；`device` 可选，用来覆盖 SDK 登录请求体里的设备指纹（imei / udid / android_id / mac / buvid / model / dp 等）；
 - `check_client(client)`：拉一次 `load_index`，网络错误重试 3 次；
 - 游戏维护：`callapi` 在 `server_error` 分支**先判维护**（`result_code` 101 或 2700–2999，或 `server_error.title`/`message` 含「维护」），命中时抛 `MaintenanceError`（`open_time` 有值时文案为 `游戏维护中，预计 {open_time} 开服`，否则 `游戏正在维护中，请耐心等待维护完成。`），不标记会话失效、不把共享登录会话标 `invalidated`，只记 WARNING；`is_maintenance(result_code, title="", message="")` 是同一套判定的公开函数，`check_dangerous` 兜底也先判维护，不会转成 `NeedRefreshError`；
-- `configure(...)`：数据目录、版本号、过码配置、通知回调；不调用也能用默认值（`~/.pcr_client`）。
+- `configure(...)`：数据目录、版本号（`version` 只影响国服，`tw_version` 只影响台服）、过码配置、通知回调；不调用也能用默认值（`~/.pcr_client`）。
 
 `pcr_client` **不 import hoshino / nonebot**，协议与 bot 解耦。`httpx.AsyncClient` 用惰性创建，避免 import 阶段被代理环境变量（如 `socks://`）打断。
+
+#### 台服：三要素直登与引继登录
+
+台服支持两种登录方式：
+
+- **三要素直登**：已有 `short_udid` / `udid` / `viewer_id` 时继续用 `TWClient(short_udid, udid, viewer_id)` + `await client.login()`，接口与用法保持兼容，不会换绑 UDID；台服请求头、SID 滚动与 TLS 校验按当前协议修正。
+- **玩家 ID + 引继密码**：没有可用三要素时用 `login_tw_with_transition_code`。协议层用新生成的 UDID 完成游客注册，再把目标账号引继到这个 UDID，最后以目标账号拉一次 `load_index` 复核。
+
+```python
+from pcr_client import login_tw_with_transition_code
+
+result = await login_tw_with_transition_code(viewer_id, transfer_password)
+result.credentials   # TWLoginCredentials：本次引继后的新三要素
+result.client        # 已完成目标 /load/index 的 TWClient
+result.index         # 目标账号的 LoadIndexResponse
+```
+
+- 签名：`login_tw_with_transition_code(viewer_id, transfer_password, *, server_id=None, udid_factory=None, http_client=None)`；`viewer_id` 接受 6-12 位数字的 `str` 或 `int`；`server_id` 不传时按玩家 ID 首位推断（1-4），`udid_factory` / `http_client` 主要供测试注入；
+- 每次成功调用都会创建**新的 UDID** 并把目标账号引继过去，旧三要素随即失效。返回的 `TWLoginCredentials` 就是新三要素（`udid` 为 32 位小写 hex、`short_udid`、整数 `viewer_id`）；
+- 返回的 `TWLoginResult` **可以直接喂给账号层**：`credentials` 就是账号库要存的三要素，`client` 已经用目标账号会话完成 `load_index`，`index` 已解析为 `LoadIndexResponse`；账号层只需登记这份会话，**不要再次登录或 `check_client`**，否则会再引继一次、再次换绑 UDID。`AccountService.bind_by_tw_transition` 就是这样复用的；
+- 引继密码只用于本次请求：只以协议要求的摘要形式进入请求体，不写入日志、异常文案或返回值，也不落库；
+- 失败语义：参数或 UDID 校验失败抛 `ValueError`，维护抛 `MaintenanceError`，业务失败抛 `ApiException`，网络 / HTTP 失败沿用 `DetailHttpError`。引继码错误或账号状态异常会得到可读文案；`result_code=208`（连续快速引继）提示稍后使用同一引继码重试。引继提交之后的任何失败，包括复核时 `now_viewer_id` / `viewer_id` 与目标不一致、维护、网络错误，都会带上「引继可能已完成，请用同一引继码重试」，异常上另有 `chain_submitted=True`；
+- 版本与 TLS：台服 APP-VER 由 `configure(tw_version="...")` 独立覆盖，默认 `DEFAULT_TW_VERSION`，不读 `version.txt`；游客阶段与登录阶段的 RES-VER、Unity 版本由台服常量维护；台服请求走标准 HTTPS 并校验 TLS 证书。
+- 台服没有类似 B 服 `access_key` 的独立可复用令牌：可复用的登录凭据就是 `udid` / `viewer_id` / `short_udid` 三要素。`SID` 是每个会话按 `viewer_id`、`udid` 和盐值派生的会话头（并随响应 `sid` 滚动），不作为持久令牌保存。
+- 从 Android PlayerPrefs 提取时，可用 `decode_tw_playerprefs(content)`（`pcr_client` 顶层导出）得到 `udid`（32 位小写 hex）、`short_udid`、`viewer_id` 和 `server_id`；它同时兼容当前 `*_lowBits/_highBits` 格式和旧的直接字段格式，并供 `parse_playerprefs()` / 上传文件绑定直接使用。返回内容等同登录凭据，不要写入日志或提交到仓库。
 
 #### 好友协议（B服 / 渠道服）
 
@@ -215,9 +249,21 @@ client = await service.query(account)
 outcome = await service.bind_by_password(qq, "bili_user", "bili_pass")
 print(outcome.text())
 
+# 台服引继绑定：玩家 ID + 引继密码，返回 BindOutcome
+outcome = await service.bind_by_tw_transition(qq, "100000001", transfer_password)
+
 # 监控类指令选号：空字符串 = 默认账号
 account, error = await service.select_account(qq, "2")
 ```
+
+#### 台服绑定与引继
+
+- 三要素绑定 `bind_by_tw(user_id, short_udid, udid, viewer_id, want_default=False)` 仍按原方式保存，可直接用于直登；旧的三要素绑定继续可用。
+- 引继绑定 `bind_by_tw_transition(user_id, viewer_id, transfer_password, want_default=False)` 先调 `login_tw_with_transition_code` 完成引继登录；成功后把 `result.credentials` 的 `short_udid` / `udid` / `viewer_id` 存为新三要素，并用 `ClientSession.remember` 直接登记 `result.client` 和 `result.index`，不再二次登录或 `check_client`——每次引继都会换绑新 UDID，二次登录会把刚绑好的账号再换到另一个 UDID 上。返回既有的 `BindOutcome`。
+- 引继密码只用于本次请求：不写入 `account` / `refreshaccount` 表，不写日志、不进异常文案，也不出现在返回值里；同一 `viewer_id` 的旧记录若残留续期凭据会被清掉（引继绑定没有可续期的帐密）。账号库里保存的只有新三要素。
+- 每次成功引继都会创建新的 UDID 并把目标账号引继过去，旧三要素随即失效。同一 QQ 重复绑定同一 `viewer_id` 是原地更新；其他 QQ 或插件里保存的旧三要素不会自动更新，也会失效，需要重新绑定（三要素或引继）。
+- 失败时不新增、不改写账号库，也不替换已有缓存会话。引继提交后的复核失败会提示「引继可能已完成，请用同一引继码重试」——这时账号可能已经换绑到新 UDID，请用**同一引继码（引继密码）**重试，重试成功同样会生成新的 UDID。失败文案已脱敏，不会回显引继密码。
+- 账号层把协议异常包装为 `BindError`，文案可直接展示；`台引继绑定账号` 指令对 `BindError` 不打印 traceback，未预期异常仍记日志。台服不参与 B服 / 渠道服的共享登录会话，引继绑定只复用 `ClientSession` 的进程内缓存；进程重启后按保存的新三要素重新直登。
 
 #### 登录缓存与「顶号」保护
 
@@ -419,6 +465,8 @@ finally:
 - **共享登录会话**：同一**游戏角色**的会话状态由 `AccountService` 实例内的 `SharedSessions` 持有，按 `(viewer_id, platform)` 共享，见 ADR 0001 / 0003。各插件仍保留自己的客户端与登录实现；只共享会话头、`viewer_id`、`expires_at`、`invalidated` 与串行锁。共享会话只在进程内，不落盘、不跨进程（见 ADR 0003）。
 - **会话失效不自动登录**：玩家自己登录游戏会顶掉机器人的会话。`query()` 只做缓存/共享会话复用和 TTL 探活，检测到会话失效就抛 `SessionTakenOverError`；只有显式 `is_force=True` 才会**强制重登**，避免把玩家踢下线。每日 5:00 的重置是例外，到 `daily_reset_time` 会按原流程登录；每日重置后的过期会话即使带 `invalidated` 也允许安全登录并清除失效标记（见 ADR 0004）。顶号后的重登策略（显式动作、到点定时任务、非定时自动重试）由调用方按 ADR 0004 决定。
 - **`重登pcr` 是人工恢复入口**：账号管理插件壳注册的唯一强制重登指令，只解析发送者的默认账号并调用 `AccountService.query(account, is_force=True)`；群聊走 Service 全匹配触发器，私聊走全局 `on_command`。成功与失败都给用户可见反馈，失败详情写日志；无绑定账号时只提示绑定，不调用登录。它可能把正在游戏的你**顶号**，这是用户显式发起该指令时接受的代价。
+- **台服引继绑定**：`login_tw_with_transition_code` 每次都用新 UDID 把目标账号引继过来，所以「成功一次 = 换绑一次」；账号层复用协议层返回的会话而不重登，避免重复换绑。引继密码只作本次请求的输入，不进入任何持久化、日志或异常文案；引继提交后的复核失败会提示用同一引继码重试，因为失败时换绑可能已经发生。
+- **台服版本与 TLS**：台服 APP-VER 由 `tw_version` 独立配置（默认 `DEFAULT_TW_VERSION`），不读写国服 `version.txt`；台服请求使用标准 HTTPS 并校验 TLS 证书，不再关闭证书验证。
 - **凭据续期与会话登录是两回事**：`access_key` 过期由保存的 B 站账密自动续期并写回数据库；会话失效则交给调用方决定要不要**强制重登**（顶号）。
 - **per-QQ 账号 vs 单账号配置**：pcr-query / pcrjjc2 是单账号 `config.json`，只需要 `pcr_client`；`pcr_account` 的 per-QQ 模型是给 bot 用的。
 - **过码通知注入**：库不直接发 QQ 消息；插件把 `private_send` 作为 `notifier` 注入。共享单例时只需要 pcr-account 插件壳注入一次。
@@ -477,8 +525,10 @@ pytest -q
 
 - 账号文本、选号、解绑目标解析；
 - 多账号 / 默认账号 / 续期凭据 / 旧库导入；
-- 绑定编排、解绑、切换默认、上传文件；
+- 绑定编排、解绑、切换默认、上传文件；台服 PlayerPrefs 当前 `*_lowBits/_highBits` 与旧格式解析、渠道服解析回归；
 - 重登pcr：群聊/私聊入口、默认账号解析、`is_force=True`、无绑定提示、成功/失败反馈、帮助文本与无别名（注入最小 hoshino / nonebot 桩的离线插件壳测试）；
+- 台服引继登录协议：请求顺序与会话头更新、默认/显式 `server_id` 与 UDID 生成、返回的新三要素与可直接调用 `load_index` 的客户端、`result_code=208` 重试提示、引继提交后复核失败的 `chain_submitted` 提示、引继密码不出现在异常/日志、台服版本与国服隔离、TLS 证书校验；
+- 台服引继绑定与指令：保存新三要素并复用协议层 client/index、引继密码不落库/不进日志、失败不改库、复核失败提示同一引继码重试、同一 viewer 原地更新、`台引继绑定账号` 的注册、参数、默认标志、错误反馈与帮助文本，以及旧三要素指令语义不变；
 - 登录缓存与 access_key 过期续期；
 - 共享登录会话：状态与键、临时键合并、采用/发布、串行锁与登录锁重入、登录权检查、客户端接入、顶号/每日重置/网络错误、实例隔离与进程级单例共享；
 - 进程级单例：多插件拿到同一个 `AccountService`、同一份登录缓存与共享登录会话；

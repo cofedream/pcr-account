@@ -4,7 +4,8 @@
 
 - ``bilibili.priconne`` 的 playerprefs：渠道服 access_key + viewer_id；
 - ``base.track``：渠道服 22 位 uid（login_id）；
-- 其他 playerprefs：台服 UDID / SHORT_UDID / VIEWER_ID。
+- 其他 playerprefs：台服 UDID / SHORT_UDID / VIEWER_ID（含当前
+  ``*_lowBits`` / ``*_highBits`` 键）。
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from __future__ import annotations
 import re
 from typing import Dict
 
-from pcr_client import Platform, decryptxml
+from pcr_client import Platform, decode_tw_playerprefs, decryptxml
 
 
 def parse_playerprefs(filename: str, content: str) -> Dict[str, object]:
@@ -35,9 +36,9 @@ def parse_playerprefs(filename: str, content: str) -> Dict[str, object]:
         fields["platform"] = Platform.qu_id.value
         return fields
 
-    account, password, viewer_id, _ = decryptxml(content, Platform.tw_id.value)
-    fields["account"] = account
-    fields["password"] = password
-    fields["viewer_id"] = viewer_id
+    tw = decode_tw_playerprefs(content)
+    fields["account"] = tw["short_udid"]
+    fields["password"] = tw["udid"]
+    fields["viewer_id"] = tw["viewer_id"]
     fields["platform"] = Platform.tw_id.value
     return fields

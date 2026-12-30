@@ -25,6 +25,7 @@ from .base import BaseClient
 from .bilbili_login import get_access_key
 from .config import (
     DEFAULT_VERSION,
+    DEFAULT_TW_VERSION,
     CaptchaConfig,
     CaptchaNotifier,
     ClientConfig,
@@ -54,8 +55,13 @@ from .errors import (
     is_session_expired,
 )
 from .platforms import GamePlatform, Platform
-from .playerpref import decrypt_access_key, decryptxml
+from .playerpref import decode_tw_playerprefs, decrypt_access_key, decryptxml
 from .response import LoadIndexResponse
+from .tw_login import (
+    TWLoginCredentials,
+    TWLoginResult,
+    login_tw_with_transition_code,
+)
 
 try:
     __version__ = _dist_version("pcr-account")
@@ -73,6 +79,7 @@ __all__ = [
     "ClientConfig",
     "CuteResultCode",
     "DEFAULT_VERSION",
+    "DEFAULT_TW_VERSION",
     "DetailHttpError",
     "GamePlatform",
     "LoadIndexResponse",
@@ -87,17 +94,21 @@ __all__ = [
     "RiskControlError",
     "SessionExpiredError",
     "TWClient",
+    "TWLoginCredentials",
+    "TWLoginResult",
     "TutorialError",
     "UnknowError",
     "check_client",
     "close_http_clients",
     "configure",
+    "decode_tw_playerprefs",
     "decrypt_access_key",
     "decryptxml",
     "get_access_key",
     "get_config",
     "is_maintenance",
     "is_session_expired",
+    "login_tw_with_transition_code",
     "load_token_config",
     "pcrclient",
     "probe_client",

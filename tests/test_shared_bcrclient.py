@@ -15,6 +15,7 @@ from pcr_client import (
     ApiException,
     BCRClient,
     DetailHttpError,
+    MaintenanceError,
     Platform,
     SessionExpiredError,
 )
@@ -216,6 +217,34 @@ class SharedBCRClientTests(unittest.IsolatedAsyncioTestCase):
 
         log.error.assert_called_once()
         log.warning.assert_not_called()
+
+    async def test_maintenance_response_keeps_shared_session_valid(self):
+        http = RecordingHttp(
+            {
+                "data_headers": {"result_code": 101},
+                "data": {
+                    "server_error": {
+                        "status": 3,
+                        "title": "维护",
+                        "message": "现在正在维护。\n请耐心等待维护完成。",
+                    }
+                },
+            }
+        )
+        client = make_client(http)
+        client.bind_shared_session(self.shared.attach(self.key))
+
+        with patch("pcr_client.apiclient.logger") as log:
+            with self.assertRaises(MaintenanceError):
+                await client.callapi(SourceIniGetMaintenanceStatusRequest())
+
+        self.assertFalse(client.session_invalid)
+        snapshot = self.shared.snapshot(111, 0)
+        self.assertFalse(snapshot.invalidated)
+        self.assertTrue(snapshot.is_valid())
+        self.assertEqual(snapshot.headers["SID"], "old-sid")
+        log.warning.assert_called_once()
+        log.error.assert_not_called()
 
     async def test_all_takeover_signals_mark_shared_session_invalidated(self):
         cases = [

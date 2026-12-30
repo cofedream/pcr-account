@@ -5,19 +5,24 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from pcr_client import (
     ApiException,
     BCRClient,
     BaseClient,
+    CuteResultCode,
     GamePlatform,
+    MaintenanceError,
+    NeedRefreshError,
     NeedReLoginError,
     Platform,
     SessionExpiredError,
+    TWClient,
     check_client,
     configure,
     get_config,
+    is_maintenance,
     is_session_expired,
     load_token_config,
     probe_client,
@@ -240,6 +245,59 @@ class SessionExpiredClassificationTests(unittest.TestCase):
         self.assertFalse(is_session_expired(None, None, ""))
 
 
+class MaintenanceClassificationTests(unittest.TestCase):
+    def test_maintenance_result_codes(self):
+        for code in (101, 2700, 2800, 2999):
+            self.assertTrue(is_maintenance(code), code)
+
+    def test_accepts_result_code_enum(self):
+        self.assertTrue(
+            is_maintenance(CuteResultCode.RESULT_CODE_MAINTENANCE_COMMON)
+        )
+        self.assertTrue(is_maintenance(CuteResultCode.RESULT_CODE_MAINTENANCE_FROM))
+        self.assertTrue(is_maintenance(CuteResultCode.RESULT_CODE_MAINTENANCE_TO))
+
+    def test_maintenance_text_in_title_or_message(self):
+        self.assertTrue(is_maintenance(1, title="维护"))
+        self.assertTrue(
+            is_maintenance(1, message="现在正在维护。\n请耐心等待维护完成。")
+        )
+
+    def test_non_maintenance_errors_are_not_classified_as_maintenance(self):
+        self.assertFalse(is_maintenance(201))
+        self.assertFalse(is_maintenance(4))
+        self.assertFalse(is_maintenance(6002))
+        self.assertFalse(is_maintenance(102, message="服务器错误"))
+        self.assertFalse(is_maintenance(1, message="服务器要求你回到标题界面"))
+        self.assertFalse(is_maintenance(2699))
+        self.assertFalse(is_maintenance(3000))
+        self.assertFalse(is_maintenance(None))
+        self.assertFalse(is_maintenance(""))
+
+
+class MaintenanceErrorTests(unittest.TestCase):
+    def test_text_with_open_time(self):
+        error = MaintenanceError("2026-12-30 18:00:00")
+        self.assertEqual(str(error), "游戏维护中，预计 2026-12-30 18:00:00 开服")
+        self.assertEqual(error.open_time, "2026-12-30 18:00:00")
+
+    def test_text_without_open_time(self):
+        error = MaintenanceError()
+        self.assertEqual(str(error), "游戏正在维护中，请耐心等待维护完成。")
+        self.assertIsNone(error.open_time)
+        self.assertEqual(error.detail, "")
+
+    def test_detail_is_kept_without_changing_text(self):
+        error = MaintenanceError(detail="现在正在维护。\n请耐心等待维护完成。")
+        self.assertEqual(str(error), "游戏正在维护中，请耐心等待维护完成。")
+        self.assertEqual(error.detail, "现在正在维护。\n请耐心等待维护完成。")
+
+    def test_open_time_and_detail_are_attributes(self):
+        error = MaintenanceError("2026-12-30 18:00:00", detail="维护通知")
+        self.assertEqual(error.open_time, "2026-12-30 18:00:00")
+        self.assertEqual(error.detail, "维护通知")
+
+
 class FakeResponse:
     def __init__(self, payload: dict):
         self.content = json.dumps(payload).encode("utf-8")
@@ -299,6 +357,169 @@ class ServerErrorMappingTests(unittest.IsolatedAsyncioTestCase):
             await client.callapi(SourceIniGetMaintenanceStatusRequest())
         self.assertNotIsInstance(ctx.exception, SessionExpiredError)
         self.assertFalse(client.session_invalid)
+
+    async def test_maintenance_101_with_session_status_raises_maintenance_error(self):
+        client = self.make_client(
+            {
+                "data_headers": {"result_code": 101},
+                "data": {
+                    "server_error": {
+                        "status": 3,
+                        "title": "维护",
+                        "message": "现在正在维护。\n请耐心等待维护完成。",
+                    }
+                },
+            }
+        )
+        with patch("pcr_client.apiclient.logger") as log:
+            with self.assertRaises(MaintenanceError) as ctx:
+                await client.callapi(SourceIniGetMaintenanceStatusRequest())
+        self.assertNotIsInstance(ctx.exception, SessionExpiredError)
+        self.assertEqual(str(ctx.exception), "游戏正在维护中，请耐心等待维护完成。")
+        self.assertFalse(client.session_invalid)
+        log.warning.assert_called_once()
+        log.error.assert_not_called()
+
+    async def test_maintenance_range_codes_raise_maintenance_error(self):
+        for code in (2700, 2850, 2999):
+            with self.subTest(code=code):
+                client = self.make_client(
+                    {
+                        "data_headers": {"result_code": code},
+                        "data": {
+                            "server_error": {"status": 3, "message": "maintenance"}
+                        },
+                    }
+                )
+                with self.assertRaises(MaintenanceError):
+                    await client.callapi(SourceIniGetMaintenanceStatusRequest())
+                self.assertFalse(client.session_invalid)
+
+    async def test_maintenance_text_beats_session_expired_status(self):
+        # status 3 通常是会话失效，但带「维护」文案时必须优先判维护。
+        client = self.make_client(
+            {
+                "data_headers": {"result_code": 1},
+                "data": {
+                    "server_error": {
+                        "status": 3,
+                        "title": "维护",
+                        "message": "现在正在维护。\n请耐心等待维护完成。",
+                    }
+                },
+            }
+        )
+        with self.assertRaises(MaintenanceError) as ctx:
+            await client.callapi(SourceIniGetMaintenanceStatusRequest())
+        self.assertNotIsInstance(ctx.exception, SessionExpiredError)
+        self.assertFalse(client.session_invalid)
+
+    async def test_check_dangerous_keeps_maintenance_error(self):
+        client = self.make_client({})
+        error = ApiException(
+            "现在正在维护。\n请耐心等待维护完成。",
+            {"result_code": 101},
+            CuteResultCode.RESULT_CODE_MAINTENANCE_COMMON.value,
+            status=3,
+        )
+        with patch.object(client, "callapi", AsyncMock(side_effect=error)):
+            with self.assertRaises(MaintenanceError) as ctx:
+                await client.check_dangerous()
+        self.assertNotIsInstance(ctx.exception, NeedRefreshError)
+        self.assertEqual(str(ctx.exception), "游戏正在维护中，请耐心等待维护完成。")
+
+    async def test_check_dangerous_uses_maintenance_result_code_as_well(self):
+        client = self.make_client({})
+        error = ApiException("boom", {"result_code": 2701}, 2701, status=1)
+        with patch.object(client, "callapi", AsyncMock(side_effect=error)):
+            with self.assertRaises(MaintenanceError):
+                await client.check_dangerous()
+
+    async def test_check_maintenance_parses_open_time(self):
+        client = self.make_client({})
+        manifest = {
+            "maintenance_message": "维护中，预计2026-12-30 18:00:00开服",
+            "manifest_ver": "1",
+            "res_key": "res",
+        }
+        with patch.object(client, "callapi", AsyncMock(return_value=manifest)):
+            with self.assertRaises(MaintenanceError) as ctx:
+                await client.check_maintenance()
+        self.assertEqual(
+            str(ctx.exception), "游戏维护中，预计 2026-12-30 18:00:00 开服"
+        )
+        self.assertEqual(ctx.exception.open_time, "2026-12-30 18:00:00")
+
+    async def test_check_maintenance_without_open_time_does_not_crash(self):
+        client = self.make_client({})
+        manifest = {
+            "maintenance_message": "现在正在维护，请稍后再试。",
+            "manifest_ver": "1",
+            "res_key": "res",
+        }
+        with patch.object(client, "callapi", AsyncMock(return_value=manifest)):
+            with self.assertRaises(MaintenanceError) as ctx:
+                await client.check_maintenance()
+        self.assertEqual(str(ctx.exception), "游戏正在维护中，请耐心等待维护完成。")
+        self.assertIsNone(ctx.exception.open_time)
+
+
+class TWServerErrorMappingTests(unittest.IsolatedAsyncioTestCase):
+    """台服 callapi 同样先判维护，再判会话失效。"""
+
+    async def call_tw(self, payload: dict):
+        with patch("pcr_client.apiclient.get_tw_http_client", return_value=FakeHttp({})):
+            client = TWClient("short-udid", "0" * 32, 123456789)
+        with (
+            patch(
+                "pcr_client.apiclient.get_tw_http_client",
+                return_value=FakeHttp({}),
+            ),
+            patch.object(client, "unpack", return_value=(payload, b"")),
+        ):
+            try:
+                await client.callapi(SourceIniGetMaintenanceStatusRequest())
+            except Exception as exc:  # noqa: BLE001 - 测试要把异常和客户端状态带出来
+                return client, exc
+        return client, None
+
+    async def test_tw_maintenance_response_raises_maintenance_error(self):
+        client, error = await self.call_tw(
+            {
+                "data_headers": {"result_code": 101},
+                "data": {
+                    "server_error": {
+                        "status": 3,
+                        "title": "维护",
+                        "message": "现在正在维护。\n请耐心等待维护完成。",
+                    }
+                },
+            }
+        )
+        self.assertIsInstance(error, MaintenanceError)
+        self.assertNotIsInstance(error, SessionExpiredError)
+        self.assertFalse(client.session_invalid)
+
+    async def test_tw_maintenance_logs_warning_not_error(self):
+        with patch("pcr_client.apiclient.logger") as log:
+            await self.call_tw(
+                {
+                    "data_headers": {"result_code": 2700},
+                    "data": {"server_error": {"status": 1, "message": "维护"}},
+                }
+            )
+        log.warning.assert_called_once()
+        log.error.assert_not_called()
+
+    async def test_tw_real_session_expiry_still_marks_invalid(self):
+        client, error = await self.call_tw(
+            {
+                "data_headers": {"result_code": 201},
+                "data": {"server_error": {"status": 201, "message": "session error"}},
+            }
+        )
+        self.assertIsInstance(error, SessionExpiredError)
+        self.assertTrue(client.session_invalid)
 
 
 class NullKeyTests(unittest.TestCase):

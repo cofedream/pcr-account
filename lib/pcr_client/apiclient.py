@@ -29,6 +29,7 @@ from .errors import (
     RiskControlError,
     SessionExpiredError,
     TutorialError,
+    is_maintenance,
     is_session_expired,
 )
 from .platforms import GamePlatform, Platform
@@ -290,8 +291,19 @@ class BCRClient(BaseClient):
                         data = data["server_error"]
                         result_code = data_headers["result_code"]
                         status = data.get("status")
+                        message = data.get("message", "")
+                        # 维护响应可能同时带 status == 3，先判维护：维护不是
+                        # 会话失效，不能置 session_invalid 或让共享会话失效，
+                        # 也不能交给调用方按续期/过码处理。
+                        if is_maintenance(
+                            result_code, data.get("title", ""), message
+                        ):
+                            logger.warning(
+                                f"pcrclient: {request.url} api maintenance {data}"
+                            )
+                            raise MaintenanceError(detail=str(message or data))
                         session_expired = is_session_expired(
-                            result_code, status, data.get("message", "")
+                            result_code, status, message
                         )
                         # 有些 API 会用「会话失效」的响应表达业务错误（如
                         # clan_battle/top 行会币数过旧）。这类预期业务错误由调用方
@@ -333,7 +345,7 @@ class BCRClient(BaseClient):
                         )
 
                     return (data, data_headers) if request.header else data
-        except ApiException:
+        except (ApiException, MaintenanceError):
             raise
         except binascii.Error:
             await asyncio.sleep(1)
@@ -379,6 +391,8 @@ class BCRClient(BaseClient):
             )
             response = ToolSdkLoginResponse(**lres)
         except ApiException as e:
+            if is_maintenance(e.result_code, message=str(e)):
+                raise MaintenanceError(detail=str(e)) from e
             if e.result_code == CuteResultCode.RESULT_CODE_ACCOUNT_BLOCK_ERROR:
                 self.device_index += 1
                 self.headers["DEVICE-ID"] = self.generate_device_id(
@@ -396,11 +410,14 @@ class BCRClient(BaseClient):
         manifest = await self.callapi(SourceIniGetMaintenanceStatusRequest())
         response = SourceIniGetMaintenanceStatusResponse(**manifest)
         if response.maintenance_message:
-            open_time = re.search(
+            match = re.search(
                 r"\d\d\d\d-\d\d-\d\d \d\d:\d\d:\d\d",
                 manifest["maintenance_message"],
-            ).group()
-            raise MaintenanceError(open_time)
+            )
+            open_time = match.group() if match else None
+            raise MaintenanceError(
+                open_time, detail=str(response.maintenance_message)
+            )
         self.headers["MANIFEST-VER"] = response.manifest_ver
         self.headers["RES-KEY"] = response.res_key
 
@@ -519,10 +536,16 @@ class TWClient(BaseClient):
                 data = data["server_error"]
                 code = data_headers["result_code"]
                 status = data.get("status")
+                message = data.get("message", "")
+                if is_maintenance(code, data.get("title", ""), message):
+                    logger.warning(
+                        f"pcrclient: {request.url} api maintenance {data}"
+                    )
+                    raise MaintenanceError(detail=str(message or data))
                 logger.info(
                     f"pcrclient: {request.url} api failed code = {code}, {data}"
                 )
-                if is_session_expired(code, status, data.get("message", "")):
+                if is_session_expired(code, status, message):
                     self.session_invalid = True
                     raise SessionExpiredError(
                         data["message"], data["status"], code, status=status
@@ -532,7 +555,7 @@ class TWClient(BaseClient):
                 )
 
             return data
-        except ApiException:
+        except (ApiException, MaintenanceError):
             raise
         except binascii.Error:
             await asyncio.sleep(1)

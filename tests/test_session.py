@@ -9,6 +9,7 @@ from pcr_account import Account, RefreshAccount, SessionTakenOverError
 from pcr_account import session as session_module
 from pcr_client import (
     AccessKeyExpiredError,
+    MaintenanceError,
     NeedRefreshError,
     Platform,
     SessionExpiredError,
@@ -52,6 +53,18 @@ class FakeStore:
     async def add_account(self, user_id, values):
         self.updated.append((user_id, values))
         return None
+
+
+class MaintenanceClient(FakeClient):
+    """登录被维护拦截：不能触发续期、缓存或发布。"""
+
+    def __init__(self):
+        super().__init__()
+        self.error = MaintenanceError("2026-12-30 18:00:00")
+
+    async def login(self):
+        self.login_calls += 1
+        raise self.error
 
 
 def make_account(platform=0, viewer_id=111):
@@ -287,6 +300,42 @@ class ClientSessionTests(unittest.IsolatedAsyncioTestCase):
         session = session_module.ClientSession(FakeStore())
         session.remember(make_account(), FakeClient())
         session.forget(make_account())
+        self.assertEqual(session.cache, {})
+
+    async def test_maintenance_login_does_not_refresh_cache_or_publish(self):
+        client = MaintenanceClient()
+        store = FakeStore(refresh=RefreshAccount(account="bili", password="pw"))
+        session = session_module.ClientSession(store)
+        account = make_account()
+        account.refresh = "bili"
+
+        with (
+            patch.object(session_module, "pcrclient", return_value=client),
+            patch.object(
+                session_module, "get_access_key", AsyncMock()
+            ) as get_key,
+        ):
+            with self.assertRaises(MaintenanceError) as ctx:
+                await session.query(account)
+
+        self.assertIs(ctx.exception, client.error)
+        self.assertEqual(client.login_calls, 1)
+        get_key.assert_not_awaited()
+        self.assertEqual(store.updated, [])
+        self.assertEqual(session.cache, {})
+        self.assertIsNone(session.shared_sessions.snapshot(111, 0))
+        self.assertIsNone(session.shared_sessions.snapshot_key(
+            session.shared_sessions.pending_key(0, "uid")
+        ))
+
+    async def test_maintenance_login_on_tw_does_not_cache(self):
+        client = MaintenanceClient()
+        session = session_module.ClientSession(FakeStore())
+        account = make_account(platform=Platform.tw_id.value)
+        with patch.object(session_module, "tw_pcrclient", return_value=client):
+            with self.assertRaises(MaintenanceError):
+                await session.query(account)
+        self.assertEqual(client.login_calls, 1)
         self.assertEqual(session.cache, {})
 
 

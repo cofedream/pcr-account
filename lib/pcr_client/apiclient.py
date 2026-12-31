@@ -29,6 +29,7 @@ from .errors import (
     RiskControlError,
     SessionExpiredError,
     TutorialError,
+    _result_code_int,
     is_maintenance,
     is_session_expired,
 )
@@ -285,6 +286,17 @@ class BCRClient(BaseClient):
                     data = format_response["data"]
 
                     if not data:
+                        # friend/accept、friend/reject、friend/cancel、
+                        # friend/remove 等端点成功时 data 为空（[] 或 {}）；
+                        # result_code=1 时这是正常空响应，交给 parse_obj
+                        # 处理空模型，不能误报成网络异常。
+                        if (
+                            _result_code_int(data_headers.get("result_code"))
+                            == CuteResultCode.API_RESULT_SUCCESS_CODE.value
+                        ):
+                            return (
+                                ({}, data_headers) if request.header else {}
+                            )
                         raise NoneResponseError(format_response)
 
                     if "server_error" in data:

@@ -12,6 +12,7 @@ from pcr_client import (
     BCRClient,
     BaseClient,
     CuteResultCode,
+    DetailHttpError,
     GamePlatform,
     MaintenanceError,
     NeedRefreshError,
@@ -357,6 +358,26 @@ class ServerErrorMappingTests(unittest.IsolatedAsyncioTestCase):
             await client.callapi(SourceIniGetMaintenanceStatusRequest())
         self.assertNotIsInstance(ctx.exception, SessionExpiredError)
         self.assertFalse(client.session_invalid)
+
+    async def test_empty_success_data_returns_empty_response(self):
+        # friend/accept、friend/reject、friend/cancel、friend/remove 成功时
+        # data 为空（[] 或 {}）；result_code=1 时这是正常响应，不能报网络异常。
+        for data in ([], {}):
+            with self.subTest(data=data):
+                client = self.make_client(
+                    {"data_headers": {"result_code": 1}, "data": data}
+                )
+                result = await client.callapi(
+                    SourceIniGetMaintenanceStatusRequest()
+                )
+                self.assertEqual(result, {})
+
+    async def test_empty_non_success_data_is_still_an_error(self):
+        client = self.make_client(
+            {"data_headers": {"result_code": 999}, "data": []}
+        )
+        with self.assertRaises(DetailHttpError):
+            await client.callapi(SourceIniGetMaintenanceStatusRequest())
 
     async def test_maintenance_101_with_session_status_raises_maintenance_error(self):
         client = self.make_client(

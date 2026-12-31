@@ -194,6 +194,7 @@ print(index.user_info.viewer_id, index.user_info.user_name)
 | `friend_remove(target_viewer_id)` | `friend/remove` | `target_viewer_id` |
 
 - 响应模型复用已有的 `FriendInfo`、`CampaignTarget`、`UnitDataForView`；五个写操作（`friend/request` 除外，它解析 `favorite_unit`）的响应为空模型。
+- 写操作成功时服务端 `data` 可能为空（`[]` 或 `{}`，实测 `friend/remove` 如此）。`callapi` 在 `result_code=1` 时把空 `data` 当正常空响应返回 `{}`，不再抛 `NoneResponseError` 误报网络异常；非成功码的空 `data` 仍按无响应处理。
 - `friend/pending_list` / `friend/request_list` 的收发方向与真实响应字段尚未在 B 服验证；协议层只按 autopcr 的生成模型解析字段，不承诺未确认的字段语义。
 - 台服未验证。好友功能只支持 B服 / 渠道服，平台限制由 `pcr-friends` 插件负责，`pcr_client` 的好友方法不额外做平台分支。
 - 只包含上述查询与写操作端点，不包含 `friend/search`、好友对战、好友任务等范围外协议。

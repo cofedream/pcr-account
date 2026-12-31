@@ -1,7 +1,11 @@
 """pcr_client 好友协议模型与 BaseClient 便捷方法（离线，不联网）。"""
 
 import unittest
+from base64 import b64encode
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from pcr_client import BCRClient, Platform
 from pcr_client.base import BaseClient
 from pcr_client.errors import ApiException
 from pcr_client.request import (
@@ -215,6 +219,57 @@ class FriendWriteTests(unittest.IsolatedAsyncioTestCase):
             await client.friend_remove(1000000000004)
 
         self.assertIs(ctx.exception, error)
+
+
+class FakeResponse:
+    def __init__(self, content: bytes):
+        self.content = content
+        self.elapsed = SimpleNamespace(total_seconds=lambda: 0.01)
+
+    def raise_for_status(self):
+        pass
+
+
+class FakeHttp:
+    def __init__(self, content: bytes):
+        self.content = content
+        self.requests = []
+
+    async def post(self, url, data=None, headers=None):
+        self.requests.append((url, data))
+        return FakeResponse(self.content)
+
+
+class FriendRemoveEmptySuccessReplayTests(unittest.IsolatedAsyncioTestCase):
+    """回归：friend/remove 成功响应 data 为空（[]）时不能误报网络异常。"""
+
+    async def test_friend_remove_parses_empty_success_response(self):
+        # 2026-12-31 B 服「删好友」真实响应（sid 已打码）：result_code=1 表示成功，
+        # data 为空；旧实现把空 data 当 NoneResponseError，用户侧变成“网络异常”。
+        payload = {
+            "data_headers": {
+                "sid": "captured-sid",
+                "request_id": "125bb7a2-9387-4246-9557-d9f543e1d976",
+                "short_udid": False,
+                "viewer_id": 1423539397179,
+                "servertime": 1798683464,
+                "result_code": 1,
+            },
+            "data": [],
+        }
+        content = b64encode(BCRClient.pack(payload, b"0" * 32))
+        http = FakeHttp(content)
+        with patch(
+            "pcr_client.apiclient.get_http_client", return_value=object()
+        ):
+            client = BCRClient("uid", "access-key", Platform.b_id.value)
+        client.client = http
+
+        result = await client.friend_remove(1128516805182)
+
+        self.assertIsInstance(result, FriendRemoveResponse)
+        self.assertEqual(len(http.requests), 1)
+        self.assertTrue(http.requests[0][0].endswith("/friend/remove"))
 
 
 if __name__ == "__main__":

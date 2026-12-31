@@ -24,6 +24,10 @@ from typing import Any, Awaitable, Callable, Optional
 #: 没有配置过版本号时使用的版本；游戏版本更新后 ``check_gamestart`` 会自动改。
 DEFAULT_VERSION = "99.9.9"
 
+#: 台服 APP-VER 的独立默认值。台服与国服版本节奏不同，不能共用
+#: ``DEFAULT_VERSION`` / ``version.txt``，否则国服版本更新会连带改坏台服请求头。
+DEFAULT_TW_VERSION = "6.0.1"
+
 #: 过码通知回调：``(qq_id, message)``，真正把消息发出去。
 CaptchaNotifier = Callable[[int, str], Awaitable[None]]
 
@@ -62,6 +66,7 @@ class CaptchaConfig:
 class ClientConfig:
     data_dir: Path = field(default_factory=default_data_dir)
     version: str = DEFAULT_VERSION
+    tw_version: str = DEFAULT_TW_VERSION
     timeout: float = 20.0
     captcha: CaptchaConfig = field(default_factory=CaptchaConfig)
     notifier: Optional[CaptchaNotifier] = None
@@ -78,6 +83,7 @@ def configure(
     *,
     data_dir: str | os.PathLike[str] | None = None,
     version: Optional[str] = None,
+    tw_version: Optional[str] = None,
     timeout: Optional[float] = None,
     captcha: Optional[CaptchaConfig] = None,
     notifier: Any = _UNSET,
@@ -85,7 +91,8 @@ def configure(
     """更新全局配置，返回更新后的配置。
 
     ``notifier`` 传 ``None`` 表示清空通知回调；不传表示保持原值。
-    版本号不传时会尝试从 ``data_dir/version.txt`` 读取。
+    版本号不传时会尝试从 ``data_dir/version.txt`` 读取（只影响国服）。
+    ``tw_version`` 是台服独立的 APP-VER，不读取 ``version.txt``。
     """
     global _config
 
@@ -101,6 +108,8 @@ def configure(
         _config.version = version
     elif data_dir is not None:
         _config.version = read_version(_config.data_dir) or DEFAULT_VERSION
+    if tw_version is not None:
+        _config.tw_version = tw_version
     return _config
 
 

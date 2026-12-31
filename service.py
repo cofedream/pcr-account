@@ -19,6 +19,7 @@ from nonebot import NoticeSession, logger, on_command, on_notice, on_startup
 
 from pcr_account import (
     NOT_BOUND_TEXT,
+    BindError,
     configure_service,
     format_bind_success,
     format_relogin_done,
@@ -39,6 +40,8 @@ sv_help = """
 【B绑定账号+uid+access_key】加号为空格，无需帐密，凭据过期后需重新提取并重新绑定
 【渠绑定账号+login_id+token】加号为空格
 【台绑定账号+short_udid+udid_viewer_id】加号为空格
+【台引继绑定账号+玩家ID+引继密码】加号为空格，建议私聊使用；引继密码等同于账号凭据，只用于本次引继登录，不会保存
+每次成功引继都会换绑新 UDID，旧的 short_udid/udid 三要素随即失效；失败若提示可能已换绑，请用同一引继码重试
 同一个QQ可以绑定多个账号（同一服务器也可以绑多个），绑定指令末尾加「默认」可把它设为默认账号
 【查看绑定账号】查看自己绑定的所有账号，带 [默认] 的账号供指令默认使用
 【切换默认账号+序号】把列表里的某个账号设为默认账号，之后所有指令默认使用它
@@ -187,6 +190,30 @@ async def bind_support_tw(session: CommandSession):
             qq_id, short_udid, udid, view_id, want_default
         )
         await session.send(format_bind_success(outcome.account, outcome.default))
+    except Exception as e:
+        logger.error(traceback.format_exc())
+        await session.send(f"绑定失败{str(e)}")
+
+
+@on_command("台引继绑定账号")
+async def bind_support_tw_transition(session: CommandSession):
+    """台服「玩家 ID + 引继密码」绑定：引继密码只用于本次请求，不保存。"""
+    content, want_default = split_default_flag(
+        session.ctx.message.extract_plain_text().split()
+    )
+    qq_id = session.ctx.user_id
+    if len(content) != 3:
+        await session.send(sv_help)
+        return
+    service = await _ensure_ready()
+    try:
+        outcome = await service.bind_by_tw_transition(
+            qq_id, content[1], content[2], want_default
+        )
+        await session.send(format_bind_success(outcome.account, outcome.default))
+    except BindError as e:
+        # 文案由账号层生成且已脱敏，直接展示，不打 traceback。
+        await session.send(str(e))
     except Exception as e:
         logger.error(traceback.format_exc())
         await session.send(f"绑定失败{str(e)}")

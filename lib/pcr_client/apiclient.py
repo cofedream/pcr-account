@@ -18,7 +18,12 @@ from loguru import logger
 from msgpack import packb, unpackb
 
 from .base import BaseClient
-from .config import configure, get_config, write_version
+from .config import (
+    DEFAULT_TW_VERSION,
+    configure,
+    get_config,
+    write_version,
+)
 from .errors import (
     ApiException,
     CuteResultCode,
@@ -68,25 +73,32 @@ bcr_headers = {
     "Connection": "Keep-Alive",
 }
 
+#: 台服客户端指纹，与国服共用字段名但取值独立（见 tw-account-login-memo）。
+TW_APP_VERSION = DEFAULT_TW_VERSION
+TW_UNITY_VERSION = "6000.0.75f1"
+#: 游客注册（匿名 /tool/*）阶段的 RES-VER。
+TW_GUEST_RES_VER = "00620001"
+#: 正式登录/引继阶段的 RES-VER。
+TW_LOGIN_RES_VER = "00620027"
+
 tw_headers = {
     "Accept-Encoding": "deflate, gzip",
-    "User-Agent": "UnityPlayer/2021.3.20f1 (UnityWebRequest/1.0, libcurl/7.84.0-DEV)",
+    "User-Agent": (
+        f"UnityPlayer/{TW_UNITY_VERSION} "
+        "(UnityWebRequest/1.0, libcurl/8.10.1-DEV)"
+    ),
     "Content-Type": "application/octet-stream",
-    "Expect": "100-continue",
-    "X-Unity-Version": "2021.3.20f1",
-    "APP-VER": "4.4.0",
+    "X-Unity-Version": TW_UNITY_VERSION,
+    "APP-VER": TW_APP_VERSION,
     "BATTLE-LOGIC-VERSION": "4",
-    "BUNDLE-VER": "",
     "DEVICE": "2",
     "DEVICE-ID": "7b1703a5d9b394e24051d7a5d4818f17",
-    "DEVICE-NAME": "OPPO PCRM00",
+    "DEVICE-NAME": "HUAWEI BRA-AL00",
     "GRAPHICS-DEVICE-NAME": "Adreno (TM) 640",
     "IP-ADDRESS": "10.0.2.15",
-    "KEYCHAIN": "",
     "LOCALE": "Jpn",
-    "PLATFORM-OS-VERSION": "Android OS 5.1.1 / API-22 (LMY48Z/rel.se.infra.20200612.100533)",
-    "REGION-CODE": "",
-    "RES-VER": "00150001",
+    "PLATFORM-OS-VERSION": "Android OS 15 / API-35 (V417IR/1500)",
+    "RES-VER": TW_LOGIN_RES_VER,
     "platform": "2",
 }
 
@@ -174,7 +186,8 @@ def get_http_client() -> httpx.AsyncClient:
 def get_tw_http_client() -> httpx.AsyncClient:
     global _tw_http_client
     if _tw_http_client is None or _tw_http_client.is_closed:
-        _tw_http_client = httpx.AsyncClient(verify=False, timeout=get_config().timeout)
+        # 正常校验 TLS 证书；台服接口是标准 HTTPS，不再关闭证书验证。
+        _tw_http_client = httpx.AsyncClient(timeout=get_config().timeout)
     return _tw_http_client
 
 
@@ -450,18 +463,30 @@ alphabet = "0123456789"
 
 
 class TWClient(BaseClient):
-    def __init__(self, short_udid: str, udid: str, viewer_id: int):
+    def __init__(
+        self,
+        short_udid: str,
+        udid: str,
+        viewer_id: int,
+        *,
+        server_id: Optional[int] = None,
+        http_client: Optional[httpx.AsyncClient] = None,
+    ):
         super().__init__()
         self.udid = udid
         self.short_udid = short_udid
         self.viewer_id = viewer_id
         self.headers = tw_headers.copy()
-        self.headers["APP-VER"] = get_config().version
+        # 台服 APP-VER 只读独立配置，不再跟随国服 version.txt。
+        self.headers["APP-VER"] = get_config().tw_version or TW_APP_VERSION
+        self.headers["RES-VER"] = TW_LOGIN_RES_VER
         self.headers["SID"] = TWClient._makemd5(
             str(self.viewer_id) + TWClient.format_uuid(udid)
         )
         self.token = TWClient.createkey()
-        self.platform = str(self.viewer_id)[0]
+        self.platform = (
+            str(server_id) if server_id is not None else str(self.viewer_id)[0]
+        )
         self.apiroot = self.api_root = (
             f'https://api{"" if self.platform == "1" else "5"}-pc.so-net.tw/'
         )
@@ -469,6 +494,8 @@ class TWClient(BaseClient):
         self.headers["DEVICE-ID"] = self.generate_device_id(
             self.udid, self.short_udid, self.device_index
         )
+        # 可选的外部 httpx 客户端（测试替身/共享连接池）；为空时沿用全局台服客户端。
+        self._http_client = http_client
 
     def _getiv(self) -> bytes:
         return self.udid[:16].encode("utf8")
@@ -511,13 +538,66 @@ class TWClient(BaseClient):
             raise ValueError("输入必须是32位的十六进制字符串")
         return f"{uuid_str[:8]}-{uuid_str[8:12]}-{uuid_str[12:16]}-{uuid_str[16:20]}-{uuid_str[20:32]}"
 
-    async def callapi(self, request: RequestBase) -> dict:
+    def _apply_response_state(self, data_headers: dict) -> None:
+        """按响应头更新会话状态：SID 滚动、viewer/短 UDID、RES-VER。"""
+        if not isinstance(data_headers, dict):
+            return
+        sid = data_headers.get("sid")
+        if sid is not None and str(sid).strip():
+            self.headers["SID"] = TWClient._makemd5(str(sid))
+        viewer = data_headers.get("viewer_id")
+        if viewer is not None and str(viewer).strip() not in ("", "0"):
+            text = str(viewer).strip()
+            try:
+                self.viewer_id = int(text)
+            except ValueError:
+                self.viewer_id = text
+        short_udid = data_headers.get("short_udid")
+        if short_udid is not None:
+            text = str(short_udid).strip()
+            if text and text != "0":
+                self.short_udid = text
+        required_res_ver = data_headers.get("required_res_ver")
+        if required_res_ver is not None and str(required_res_ver).strip():
+            self.headers["RES-VER"] = str(required_res_ver)
+
+    def _reset_session(
+        self,
+        viewer_id: Union[int, str],
+        short_udid: str,
+        *,
+        res_ver: str = TW_LOGIN_RES_VER,
+    ) -> None:
+        """重建一次全新登录会话：SID 回到初始值，RES-VER 用登录阶段版本。
+
+        DEVICE-ID 保持不变（同一台设备/同一 udid），只切换 viewer/short 与 SID。
+        """
+        self.viewer_id = viewer_id
+        self.short_udid = short_udid
+        self.headers["RES-VER"] = res_ver
+        self.headers["SID"] = TWClient._makemd5(
+            str(viewer_id) + TWClient.format_uuid(self.udid)
+        )
+        self.session_invalid = False
+
+    async def _call_api(
+        self,
+        request: RequestBase,
+        *,
+        anonymous: bool = False,
+        log_error_data: bool = True,
+    ) -> Tuple[dict, dict]:
+        """发起一次台服请求，返回 ``(data, data_headers)``。
+
+        ``anonymous`` 用于游客注册的匿名 ``/tool/*`` 接口：请求体里的
+        ``viewer_id`` 加密的是当前 viewer（此时为 0），但 ``PARAM`` 末尾的
+        viewer 段为空串，并额外携带 ``UDID`` 请求头。
+        """
         key = TWClient.createkey()
 
         try:
-            if self.viewer_id:
-                request.viewer_id = b64encode(self.encrypt(str(self.viewer_id), key))
-                request.tw_server_id = self.platform
+            request.viewer_id = b64encode(self.encrypt(str(self.viewer_id), key))
+            request.tw_server_id = self.platform
             packed, crypted = self.pack(request.dict(by_alias=True), key)
 
             self.headers["PARAM"] = sha1(
@@ -525,23 +605,29 @@ class TWClient(BaseClient):
                     TWClient.format_uuid(self.udid)
                     + f"/{request.url}"
                     + b64encode(packed).decode("utf8")
-                    + str(self.viewer_id)
+                    + ("" if anonymous else str(self.viewer_id))
                 ).encode("utf8")
             ).hexdigest()
             self.headers["SHORT-UDID"] = TWClient._encode(self.short_udid)
+            headers = self.headers
+            if anonymous:
+                # UDID 头与 SHORT-UDID 共用同一套 4 倍展开编码，输入是 36 位 UUID。
+                headers = dict(self.headers)
+                headers["UDID"] = TWClient._encode(
+                    TWClient.format_uuid(self.udid)
+                )
 
-            resp = await get_tw_http_client().post(
-                self.apiroot + request.url, data=crypted, headers=self.headers
+            http_client = self._http_client or get_tw_http_client()
+            resp = await http_client.post(
+                self.apiroot + request.url, data=crypted, headers=headers
             )
+            raise_for_status = getattr(resp, "raise_for_status", None)
+            if callable(raise_for_status):
+                raise_for_status()
             response = self.unpack(resp.content)[0]
 
             data_headers = response["data_headers"]
-
-            if "viewer_id" in data_headers:
-                self.viewer_id = data_headers["viewer_id"]
-
-            if "required_res_ver" in data_headers:
-                self.headers["RES-VER"] = data_headers["required_res_ver"]
+            self._apply_response_state(data_headers)
             data = response["data"]
 
             if "server_error" in data:
@@ -550,37 +636,54 @@ class TWClient(BaseClient):
                 status = data.get("status")
                 message = data.get("message", "")
                 if is_maintenance(code, data.get("title", ""), message):
-                    logger.warning(
-                        f"pcrclient: {request.url} api maintenance {data}"
-                    )
+                    if log_error_data:
+                        logger.warning(
+                            f"pcrclient: {request.url} api maintenance {data}"
+                        )
+                    else:
+                        logger.warning(
+                            f"pcrclient: {request.url} api maintenance code = {code}"
+                        )
                     raise MaintenanceError(detail=str(message or data))
-                logger.info(
-                    f"pcrclient: {request.url} api failed code = {code}, {data}"
-                )
+                if log_error_data:
+                    logger.info(
+                        f"pcrclient: {request.url} api failed code = {code}, {data}"
+                    )
+                else:
+                    logger.info(
+                        f"pcrclient: {request.url} api failed code = {code}"
+                    )
                 if is_session_expired(code, status, message):
                     self.session_invalid = True
                     raise SessionExpiredError(
-                        data["message"], data["status"], code, status=status
+                        message, data_headers, code, status=status
                     )
-                raise ApiException(
-                    data["message"], data["status"], code, status=status
-                )
+                raise ApiException(message, data_headers, code, status=status)
 
-            return data
+            return data, data_headers
         except (ApiException, MaintenanceError):
             raise
         except binascii.Error:
             await asyncio.sleep(1)
-            return await self.callapi(request)
+            return await self._call_api(
+                request,
+                anonymous=anonymous,
+                log_error_data=log_error_data,
+            )
         except (NoneResponseError, httpx.HTTPStatusError, httpx.HTTPError) as e:
             raise DetailHttpError(e.__repr__()) from e
         except Exception:
             logger.error(traceback.format_exc())
             raise
 
+    async def callapi(self, request: RequestBase) -> dict:
+        data, _ = await self._call_api(request)
+        return data
+
     async def login(self):
-        # self.headers["APP-VER"] = await self.get_ver()
         self.session_invalid = False
-        self.headers["APP-VER"] = get_config().version
+        self.headers["APP-VER"] = (
+            get_config().tw_version or TW_APP_VERSION
+        )
         await self.callapi(CheckAgreementRequest())
         await self.callapi(CheckGameStartRequest())

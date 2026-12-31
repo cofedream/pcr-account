@@ -64,6 +64,63 @@ class CheckAgreementRequest(RequestBase):
         return "check/check_agreement"
 
 
+class TWCheckGameStartRequest(RequestBase):
+    """台服 11 步登录用的 ``/check/game_start``：只带 ``tw_server_id``。
+
+    与 ``CheckGameStartRequest`` 区分开，避免把 ``apptype`` / ``campaign_*``
+    这类国服字段带进台服引继流程（老的三要素直登仍沿用原请求类）。
+    """
+
+    @property
+    def url(self) -> str:
+        return "check/game_start"
+
+    @property
+    def header(self) -> bool:
+        return True
+
+
+class ToolCheckAgreementRequest(RequestBase):
+    """台服游客注册前的匿名 ``/tool/check_agreement``。"""
+
+    @property
+    def url(self) -> str:
+        return "tool/check_agreement"
+
+
+class ToolSignupRequest(RequestBase):
+    """台服游客注册的匿名 ``/tool/signup``。"""
+
+    carrier: str = None
+    agreement_ver: int = None
+    policy_ver: int = None
+
+    @property
+    def url(self) -> str:
+        return "tool/signup"
+
+
+class AccountGetByTransitionCodeRequest(RequestBase):
+    """按「玩家 ID + 引继密码 md5」查询可引继账号。"""
+
+    input_viewer_id: int = None
+    password: str = None
+
+    @property
+    def url(self) -> str:
+        return "account/get_by_transition_code"
+
+
+class AccountChainByTransitionCodeRequest(AccountGetByTransitionCodeRequest):
+    """把目标账号引继到当前游客设备上。"""
+
+    connect_type: int = None
+
+    @property
+    def url(self) -> str:
+        return "account/chain_by_transition_code"
+
+
 class SourceIniGetMaintenanceStatusRequest(RequestBase):
     @property
     def url(self) -> str:

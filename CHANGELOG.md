@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- 修复 B 服 / 渠道服成功响应 `data` 为空时被误判为**网络异常**的问题：`BCRClient.callapi` 在 `data` 为空且 `result_code=1` 时返回空响应 `{}`（`request.header` 请求附带 `data_headers`），不再抛 `NoneResponseError` → `DetailHttpError`；非成功码的空 `data` 仍按无响应处理。`friend/accept`、`friend/reject`、`friend/cancel`、`friend/remove` 等空响应写操作不再误报“操作失败：网络异常”。
+- 新增空成功响应、非成功码空 `data` 与真实 `friend/remove` 响应重放的离线回归测试；README 记录空响应语义。
+
 ## 0.3.3
 
 - 修复维护期间 `tool/sdk_login` 的维护响应（`result_code=101` / `status=3` / 标题「维护」）被误判为**会话失效**，继而触发 `NeedRefreshError` → `access_key` 续期/过码循环的问题：
